@@ -21,12 +21,10 @@ una vez.
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import os
 import re
 import sys
-import threading
 import time
 import unicodedata
 from datetime import datetime
@@ -55,55 +53,22 @@ API_TIMEOUT_MS = 120_000
 # en un error claro en vez de en un "pensando" eterno.
 #
 # Se puede subir (o volver a 0, a sabiendas) con SP_DOWNLOAD_TIMEOUT_MS.
+#
+# Ya NO se usa para el cuerpo del archivo: los bytes no pasan por Playwright
+# (ver _bajar_streaming y el comentario de _resolver_lote_async). Queda para
+# las llamadas a la API de listado, que si van por ahi.
 DOWNLOAD_TIMEOUT_MS = int(os.getenv("SP_DOWNLOAD_TIMEOUT_MS", str(20 * 60_000)))
 
-# Cada cuanto avisar que una operacion larga sigue viva. Ver Latido.
-LATIDO_SEGUNDOS = int(os.getenv("LATIDO_SEGUNDOS", "20"))
+# Tamanio de chunk al bajar a disco. 1 MB: suficiente para no hacer miles de
+# llamadas y chico para que la barra se mueva seguido.
+CHUNK_BYTES = 1024 * 1024
 
-
-class Latido:
-    """Imprime una linea cada LATIDO_SEGUNDOS mientras dura algo lento.
-
-    POR QUE EXISTE
-    --------------
-    Bajar un Excel de 280 MB no imprime NADA hasta que termina: el `print` del
-    "[OK]" viene despues de tener los bytes. En consola eso se tolera; en la
-    interfaz, que solo muestra lineas de log, se ve exactamente igual que un
-    proceso colgado -- y fue lo que se reporto.
-
-    No es una barra de progreso: la APIRequestContext de Playwright entrega el
-    cuerpo de una sola vez (`body()`), asi que no hay bytes parciales que
-    contar. Lo que si se puede afirmar con honestidad es "sigue andando, van N
-    segundos", y eso es suficiente para distinguir lento de colgado.
-
-    Corre en un hilo aparte y escribe por stdout como todo lo demas, asi que
-    las lineas salen por el mismo pipe que lee la interfaz."""
-
-    def __init__(self, etiqueta: str, cada: int = LATIDO_SEGUNDOS):
-        self.etiqueta = etiqueta
-        self.cada = max(1, cada)
-        self._parar = threading.Event()
-        self._hilo: threading.Thread | None = None
-
-    def __enter__(self):
-        t0 = time.time()
-
-        def latir():
-            # wait() devuelve True cuando lo frenaron: sale sin imprimir de mas.
-            while not self._parar.wait(self.cada):
-                print("      ... {} sigue en curso ({:.0f}s)".format(
-                    self.etiqueta, time.time() - t0), flush=True)
-
-        self._hilo = threading.Thread(target=latir, daemon=True)
-        self._hilo.start()
-        return self
-
-    def __exit__(self, *_exc):
-        self._parar.set()
-        if self._hilo:
-            self._hilo.join(timeout=2)
-        return False
-
+# Cada cuanto refrescar la barra de progreso. En consola se reescribe en el
+# lugar con \r; en la interfaz (stdout es un pipe, no una terminal) cada
+# refresco seria una linea nueva, asi que ahi se emite mucho mas espaciado.
+BARRA_SEG_TTY = 0.25
+BARRA_SEG_PIPE = 3.0
+BARRA_PCT_PIPE = 10.0
 
 # =============================================================================
 # 0. COMO SE INVOCA PYTHON EN ESTA MAQUINA
@@ -280,33 +245,44 @@ async def _listar(req, web_url: str, carpeta: str) -> list[dict]:
     return (await r.json()).get("value", [])
 
 
-async def _bajar_uno(req, web_url: str, carpeta: str, nombre: str) -> tuple[bytes, str]:
-    archivos = await _listar(req, web_url, carpeta)
-    objetivo = _norm(nombre)
-    match = next((a for a in archivos if _norm(a["Name"]) == objetivo), None)
-    if match is None:
-        vistos = sorted(a["Name"] for a in archivos)
-        raise FileNotFoundError(
-            "No encontre '{}' en '{}'.\n  Vistos: {}".format(nombre, carpeta, vistos))
+async def _resolver_lote_async(cfg: dict, pedidos: list[tuple[str, str, Path]]
+                               ) -> tuple[list[dict], dict]:
+    """Login + resolver cada pedido, SIN bajar un solo byte de contenido.
 
-    url = "{}/_api/web/GetFileByServerRelativeUrl('{}')/$value".format(
-        web_url, _odata(match["ServerRelativeUrl"]))
-    r = await req.get(url, timeout=DOWNLOAD_TIMEOUT_MS)
-    if not r.ok:
-        raise RuntimeError("Error descargando {}: {}".format(
-            match["ServerRelativeUrl"], r.status))
-    return await r.body(), match.get("TimeLastModified", "")[:10]
+    Devuelve (resueltos, cookies):
+        resueltos = [{nombre, destino, url, tamanio, modificado}]
+        cookies   = {nombre: valor} de la sesion, para la descarga de afuera
 
+    POR QUE LOS BYTES NO PASAN POR PLAYWRIGHT
+    -----------------------------------------
+    Antes el cuerpo del archivo se traia con ctx.request.get(...).body(), y con
+    los archivos grandes el proceso quedaba congelado SIN trafico de red. El log
+    del 5-nov-2026 mostro por que:
 
-async def _descargar_lote_async(cfg: dict, pedidos: list[tuple[str, str, Path]]) -> None:
-    """pedidos = [(carpeta_sharepoint, nombre_archivo, destino_en_disco)].
-    UN solo login para todo el lote: cada login tarda ~15 s y son 11 archivos."""
+        Error: EPIPE: broken pipe, write
+            at PipeTransport.send (playwright/driver/.../coreBundle.js)
+
+    El driver Node de Playwright se muere al intentar pasarle el cuerpo a Python
+    por su pipe de protocolo. La descarga HTTP ya habia terminado DENTRO del
+    driver; lo que reventaba era el traspaso de esos bytes al proceso Python
+    (el protocolo los serializa, asi que un archivo de 280 MB se convierte en
+    cientos de MB de mensaje). Por eso no habia consumo de datos: no faltaba
+    descargar nada, estaba trabado del otro lado.
+
+    Y encaja con los tamanios: pauta (25/15/2 MB) y recibos (31 MB) pasaban;
+    ContactDetails (280 MB) y Clever (70 MB) no.
+
+    Asi que Playwright hace lo unico que solo el puede hacer -- el login
+    interactivo de Microsoft -- y de ahi salen las cookies. Los bytes se bajan
+    afuera, en streaming directo a disco, que ademas nunca tiene el archivo
+    entero en memoria y permite una barra de progreso de verdad."""
     from playwright.async_api import async_playwright
 
     sp = cfg["sharepoint"]
+    resueltos, errores = [], []
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        ctx = await browser.new_context(accept_downloads=True)
+        ctx = await browser.new_context()
         page = await ctx.new_page()
         try:
             await page.goto(sp["start_url"], timeout=LOGIN_TIMEOUT_MS)
@@ -314,34 +290,147 @@ async def _descargar_lote_async(cfg: dict, pedidos: list[tuple[str, str, Path]])
             req = ctx.request
             print("      sitio: {}".format(sp["web_url"]))
 
-            # Un archivo que falla NO aborta el lote: el login cuesta ~15 s y
-            # perderlo por un nombre mal escrito obliga a repetir todo. Se
-            # acumulan los errores y se reportan juntos al final.
-            errores = []
-            for i, (carpeta, nombre, destino) in enumerate(pedidos, 1):
-                # Se avisa ANTES de empezar: el "[OK]" de abajo solo sale
-                # cuando los bytes ya estan, y con un Excel grande eso son
-                # varios minutos de silencio que parecen un cuelgue.
-                print("      [{}/{}] bajando {} ...".format(i, len(pedidos), nombre),
-                      flush=True)
-                t0 = time.time()
-                try:
-                    with Latido(nombre):
-                        data, modificado = await _bajar_uno(
-                            req, sp["web_url"], carpeta, nombre)
-                except Exception as e:
-                    print("      [ERROR] {}: {}".format(nombre, e), file=sys.stderr)
+            # El listado SI va por Playwright: es un JSON chico y ya esta
+            # autenticado. Solo el cuerpo del archivo se saca de ese camino.
+            cache: dict[str, list[dict]] = {}
+            for carpeta, nombre, destino in pedidos:
+                if carpeta not in cache:
+                    cache[carpeta] = await _listar(req, sp["web_url"], carpeta)
+                objetivo = _norm(nombre)
+                match = next((a for a in cache[carpeta]
+                              if _norm(a["Name"]) == objetivo), None)
+                if match is None:
+                    vistos = sorted(a["Name"] for a in cache[carpeta])
+                    print("      [ERROR] no encontre '{}' en '{}'\n"
+                          "              vistos: {}".format(nombre, carpeta, vistos),
+                          file=sys.stderr)
                     errores.append(nombre)
                     continue
-                destino.parent.mkdir(parents=True, exist_ok=True)
-                destino.write_bytes(data)
-                print("      [OK] {:<40} {:>8.1f} MB en {:>5.0f}s  (SP {})".format(
-                    nombre[:40], len(data) / 1048576, time.time() - t0, modificado),
-                    flush=True)
-            if errores:
-                raise RuntimeError("no se pudieron bajar: {}".format(errores))
+                resueltos.append({
+                    "nombre": nombre,
+                    "destino": destino,
+                    "url": "{}/_api/web/GetFileByServerRelativeUrl('{}')/$value".format(
+                        sp["web_url"], _odata(match["ServerRelativeUrl"])),
+                    "tamanio": int(match.get("Length") or 0),
+                    "modificado": (match.get("TimeLastModified") or "")[:10],
+                })
+
+            galletas = {c["name"]: c["value"] for c in await ctx.cookies()}
         finally:
             await browser.close()
+
+    if errores:
+        raise RuntimeError("no se pudieron ubicar en SharePoint: {}".format(errores))
+    return resueltos, galletas
+
+
+def _barra(bajado: int, total: int, velocidad: float) -> str:
+    """Barra ASCII. ASCII a proposito: los bloques Unicode se rompen en una
+    consola con codepage cp1252, y esto tiene que leerse igual en cmd, en Git
+    Bash y en el log de la interfaz."""
+    ancho = 24
+    if total > 0:
+        frac = min(1.0, bajado / total)
+        llenos = int(frac * ancho)
+        barra = "=" * llenos + (">" if llenos < ancho else "") + " " * (ancho - llenos - 1)
+        pct = "{:5.1f}%".format(frac * 100)
+        de = "{:>6.1f}/{:.1f} MB".format(bajado / 1048576, total / 1048576)
+        if velocidad > 0:
+            queda = (total - bajado) / velocidad
+            eta = "  eta {:>4.0f}s".format(queda) if queda >= 1 else "  eta   0s"
+        else:
+            eta = ""
+    else:
+        # Sin Content-Length no hay porcentaje honesto que mostrar.
+        barra = " " * ancho
+        pct = "  ? %"
+        de = "{:>6.1f} MB".format(bajado / 1048576)
+        eta = ""
+    return "[{}] {}  {}  {:>5.1f} MB/s{}".format(
+        barra, pct, de, velocidad / 1048576, eta)
+
+
+def _bajar_streaming(url: str, galletas: dict, destino: Path, nombre: str,
+                     tamanio: int) -> int:
+    """Baja a disco en chunks, con barra de progreso. Devuelve los bytes.
+
+    Escribe a un .parcial y renombra al final: si se corta a mitad, no queda un
+    Excel truncado que la etapa siguiente tome por bueno."""
+    import urllib.request
+
+    pedido = urllib.request.Request(url, headers={
+        "Cookie": "; ".join("{}={}".format(k, v) for k, v in galletas.items()),
+        "Accept": "*/*",
+        # SharePoint rechaza el User-Agent por defecto de urllib en algunos
+        # tenants; con uno de navegador no discute.
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/120.0 Safari/537.36"),
+    })
+
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    parcial = destino.with_suffix(destino.suffix + ".parcial")
+
+    es_tty = sys.stdout.isatty()
+    cada = BARRA_SEG_TTY if es_tty else BARRA_SEG_PIPE
+    t0 = ultimo = time.time()
+    ultimo_pct = -BARRA_PCT_PIPE
+    bajado = 0
+
+    # El timeout es por LECTURA de socket, no total: un archivo grande puede
+    # tardar lo que tarde, pero si deja de llegar nada se corta.
+    with urllib.request.urlopen(pedido, timeout=120) as r:
+        total = tamanio or int(r.headers.get("Content-Length") or 0)
+        print("      {}  ({:.1f} MB)".format(nombre, total / 1048576)
+              if total else "      {}".format(nombre), flush=True)
+        with open(parcial, "wb") as fh:
+            while True:
+                trozo = r.read(CHUNK_BYTES)
+                if not trozo:
+                    break
+                fh.write(trozo)
+                bajado += len(trozo)
+
+                ahora = time.time()
+                pct = (bajado / total * 100) if total else 0
+                if es_tty:
+                    mostrar = (ahora - ultimo) >= cada
+                else:
+                    # En un pipe cada refresco es una linea: se espacia por
+                    # tiempo Y por porcentaje para no inundar el log.
+                    mostrar = ((ahora - ultimo) >= cada
+                               and (pct - ultimo_pct) >= BARRA_PCT_PIPE)
+                if mostrar:
+                    vel = bajado / max(0.001, ahora - t0)
+                    linea = "      " + _barra(bajado, total, vel)
+                    if es_tty:
+                        sys.stdout.write("\r" + linea)
+                        sys.stdout.flush()
+                    else:
+                        print(linea, flush=True)
+                    ultimo, ultimo_pct = ahora, pct
+
+    if es_tty:
+        sys.stdout.write("\r" + " " * 100 + "\r")
+        sys.stdout.flush()
+
+    # Verificar el tamanio ANTES de dar el archivo por bueno.
+    #
+    # urllib NO comprueba que lleguen los bytes que anuncio el Content-Length:
+    # si el servidor corta la conexion a mitad, read() devuelve b"" y el bucle
+    # termina de lo mas normal, sin excepcion. Sin este chequeo un Excel
+    # truncado se renombraba al nombre final y la etapa siguiente lo tomaba por
+    # completo -- calculando sobre datos a medias y sin que nadie se enterara.
+    # Verificado con un servidor que corta a los 2 MB de 40: pasaba.
+    if total and bajado != total:
+        parcial.unlink(missing_ok=True)
+        raise RuntimeError(
+            "descarga incompleta: llegaron {:,} de {:,} bytes ({:.1f}%). "
+            "El archivo se descarto para que nadie lo tome por bueno."
+            .format(bajado, total, bajado / total * 100))
+
+    parcial.replace(destino)
+    return bajado
 
 
 async def _fechas_async(cfg: dict, pedidos: list[tuple[str, str]]) -> dict:
@@ -387,12 +476,48 @@ def fechas_en_sharepoint(cfg: dict, pedidos: list[tuple[str, str]]) -> dict:
 
 
 def descargar_de_sharepoint(cfg: dict, pedidos: list[tuple[str, str, Path]]) -> None:
-    """Version sincrona de _descargar_lote_async. `pedidos` ya viene filtrado
-    por quien llama (los que se reusan no llegan acá)."""
+    """Baja de SharePoint los `pedidos`, que ya vienen filtrados por quien
+    llama (los que se reusan no llegan acá).
+
+    DOS FASES, Y NO ES UN DETALLE
+    -----------------------------
+      1. Playwright: UN solo login para todo el lote (cada login cuesta ~15 s)
+         y resolver nombre -> URL + tamanio. Despues se cierra el navegador.
+      2. Descarga en streaming a disco, con barra de progreso, sin Playwright
+         en el medio -- ver _resolver_lote_async para el por que (el driver
+         Node moria con EPIPE al pasar archivos grandes).
+
+    Cerrar el navegador antes de bajar tambien libera la memoria de Chromium
+    justo cuando viene la parte pesada."""
     if not pedidos:
         print("      (nada que bajar de SharePoint)")
         return
-    asyncio.run(_descargar_lote_async(cfg, pedidos))
+
+    resueltos, galletas = asyncio.run(_resolver_lote_async(cfg, pedidos))
+    if not galletas:
+        raise RuntimeError(
+            "el login no dejo cookies de sesion: sin ellas no se puede bajar "
+            "nada por fuera de Playwright")
+
+    errores = []
+    for i, item in enumerate(resueltos, 1):
+        print("      [{}/{}] bajando...".format(i, len(resueltos)), flush=True)
+        t0 = time.time()
+        try:
+            n = _bajar_streaming(item["url"], galletas, item["destino"],
+                                 item["nombre"], item["tamanio"])
+        except Exception as e:
+            print("      [ERROR] {}: {}".format(item["nombre"], e), file=sys.stderr)
+            errores.append(item["nombre"])
+            continue
+        seg = time.time() - t0
+        print("      [OK] {:<34} {:>8.1f} MB en {:>5.0f}s  {:>5.1f} MB/s  (SP {})"
+              .format(item["nombre"][:34], n / 1048576, seg,
+                      n / 1048576 / max(0.001, seg), item["modificado"]),
+              flush=True)
+
+    if errores:
+        raise RuntimeError("no se pudieron bajar: {}".format(errores))
 
 
 # =============================================================================

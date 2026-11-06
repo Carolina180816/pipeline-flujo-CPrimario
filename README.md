@@ -399,13 +399,40 @@ de origen. No lleva secretos — `vendorizar.py` los borra al copiar.
 
 ## Cosas que conviene saber
 
-**Las descargas de SharePoint tienen techo y avisan que siguen vivas.**
-Bajar un Excel de ~280 MB por la API de Playwright tarda varios minutos y no
-imprime nada hasta terminar, así que en la interfaz se veía igual que un
-cuelgue — y encima el timeout estaba en `0`, o sea *sin límite*: una descarga
-estancada no fallaba nunca. Ahora hay un tope finito (20 min por archivo,
-`SP_DOWNLOAD_TIMEOUT_MS`) y un latido que imprime `... sigue en curso (Ns)` cada
-20 segundos (`LATIDO_SEGUNDOS`). Lento y colgado ya se distinguen.
+**Los bytes de SharePoint NO pasan por Playwright, y hay una razón.**
+Los archivos se bajaban con `ctx.request.get(...).body()` de Playwright, y con
+los grandes el proceso quedaba **congelado sin tráfico de red**. El log dio el
+motivo exacto:
+
+```
+Error: EPIPE: broken pipe, write
+    at PipeTransport.send (playwright/driver/.../coreBundle.js)
+```
+
+El driver Node de Playwright se muere al pasarle el cuerpo del archivo a Python
+por su pipe de protocolo. La descarga HTTP ya había terminado *dentro* del
+driver; lo que reventaba era el traspaso de esos bytes al proceso Python (el
+protocolo los serializa, así que 280 MB se vuelven cientos de MB de mensaje).
+Por eso no había consumo de datos: no faltaba descargar nada, estaba trabado del
+otro lado. Y encaja con los tamaños — pauta (25/15/2 MB) y recibos (31 MB)
+pasaban; ContactDetails (280 MB) y Clever (70 MB) no.
+
+Ahora son **dos fases**: Playwright hace lo único que sólo él puede hacer —el
+login de Microsoft— y de ahí salen las cookies; después se cierra el navegador y
+los bytes se bajan en **streaming directo a disco** con `urllib`, en chunks de
+1 MB, con barra de progreso real (%, MB, MB/s y ETA). Nunca se tiene el archivo
+entero en memoria.
+
+La barra se adapta a dónde escribe: en consola se reescribe en el lugar con
+`` cuatro veces por segundo; en la interfaz (donde stdout es un pipe y cada
+`` sería una línea nueva) se emite espaciada, cada 10% y como mucho cada 3 s.
+
+**Y verifica el tamaño antes de dar el archivo por bueno.** `urllib` no
+comprueba que lleguen los bytes del `Content-Length`: si el servidor corta la
+conexión a mitad, `read()` devuelve vacío y el bucle termina sin error. Sin ese
+chequeo un Excel truncado se renombraba al nombre final y la etapa siguiente
+calculaba sobre datos a medias, en silencio. Verificado con un servidor que
+corta a los 3 MB de 24: ahora falla y descarta el archivo.
 
 **`metas.py` lee su propia salida previa.** `RUTA_METAS_MES_IN` apunta a
 `consolidado_metas_mes.parquet`, el mismo archivo que escribe: el cálculo es
