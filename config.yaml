@@ -1,0 +1,360 @@
+# =============================================================================
+# config.yaml — Pipeline UMV Dana
+# =============================================================================
+# Todas las rutas del flujo viven acá. El codigo no tiene ninguna ruta escrita
+# a mano, asi que mover una fuente en SharePoint o en S3 es editar este archivo
+# y nada mas.
+#
+# CREDENCIALES: lo que venga del entorno GANA sobre lo escrito acá.
+#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION / S3_BUCKET
+#   SP_USER / SP_PASS
+# Por eso el flujo corre en cualquier equipo: se exportan las variables y no
+# hace falta tocar el YAML ni tener la estructura de carpetas del repo.
+#
+# EL WORKSPACE
+# ------------
+# Los scripts del pipeline (metas.py, Consolidado Leads.py) tienen las rutas
+# escritas a mano y relativas, y NO se reescriben. Asi que el flujo arma un
+# workspace que reproduce el layout que esperan:
+#
+#   <workspace>/                            <- equivale a la raiz del repo
+#     Bases Parquet/                        <- "../Bases Parquet/..."
+#     Contact_Details_Consolidado.parquet   <- "../Contact_Details_Consolidado.parquet"
+#     metas/Historico Metas.xlsx            <- "../metas/Historico Metas.xlsx"
+#     medallion/                            <- equivale a "Nueva Medallion"; es
+#                                              el CWD de metas.py y de
+#                                              Consolidado Leads.py
+#       Silver/<canal>_Silver.parquet       <- DIR_SILVER_PAUTA = "./Silver"
+#       Metas/metas.py
+#       Contact_Details/Consolidado Leads.py
+#
+# Verificado contra las constantes de cada script: metas.py y
+# Consolidado Leads.py corren con CWD = medallion/ (igual que el
+# CWD_OVERRIDE de Pipeline Orquestado/main.py para metas_generales.py).
+# =============================================================================
+
+aws:
+  # LAS CREDENCIALES VIVEN EN .env, NO ACA.
+  # Este archivo se comparte y viaja con la carpeta; el .env no (esta en
+  # .gitignore). comun.cargar_dotenv() lo lee antes de aplicar el override de
+  # entorno, asi que basta con copiar .env.example a .env y completarlo.
+  # Dejar estos dos vacios: si falta el .env, el error dice exactamente que hacer.
+  access_key: ""
+  secret_key: ""
+  region: "us-west-2"
+  bucket: "umv-bi-322234948578-us-west-2-an"
+  raiz: "Marketing_y_Ventas/UMV"
+
+sharepoint:
+  start_url: "https://scalaco.sharepoint.com"
+  web_url: "https://scalaco.sharepoint.com/sites/ScalalearningUMV"
+  # Cuenta de servicio SIN MFA. Si le activan verificacion en dos pasos, todo
+  # el flujo deja de funcionar (mismo requisito que el pipeline unificado).
+  # Usuario y clave salen de SP_USER / SP_PASS en .env -- ver el comentario de
+  # aws arriba. Solo la etapa 'descargar' los necesita.
+  usuario: ""
+  clave: ""
+  carpetas:
+    matriculas: "/sites/ScalalearningUMV/Documentos compartidos/Bases y Reportes Generales/Matriculas"
+    leads: "/sites/ScalalearningUMV/Documentos compartidos/Seguimiento Interno/Leads"
+    automatizaciones: "/sites/ScalalearningUMV/Documentos compartidos/Automatizaciones"
+    # Pauta: una subcarpeta por canal. Solo Facebook, Google y Tiktok.
+    # LinkedIn y Programatica existen en SharePoint pero NO entran: LinkedIn es
+    # residuo (su ultimo dato es de 2024-12) y Programatica esta vacia.
+    # Clever NO es un canal de pauta: no tiene Excel de campanias porque no se
+    # paga por click. Su inversion sale de los leads (Leads/Clever.xlsx) por
+    # CPL fijo mensual/nivel, con CPL_Clever.xlsx de Automatizaciones -- mismo
+    # criterio que CAC.py::inversion_clever_por_fila().
+    pauta_facebook: "/sites/ScalalearningUMV/Documentos compartidos/Seguimiento Interno/Pauta/Facebook"
+    pauta_google: "/sites/ScalalearningUMV/Documentos compartidos/Seguimiento Interno/Pauta/Google"
+    pauta_tiktok: "/sites/ScalalearningUMV/Documentos compartidos/Seguimiento Interno/Pauta/Tiktok"
+
+# =============================================================================
+# INSUMOS — lo que el flujo baja al workspace antes de calcular nada
+# =============================================================================
+# =============================================================================
+# INSUMOS - lo que cada AUTOMATIZACION baja antes de calcular
+# =============================================================================
+# Ya NO hay una etapa 'descargar' global: cada automatizacion baja LO SUYO.
+#
+# POR QUE SE PARTIO ASI
+#   Una sola fase de descarga obligaba a bajar todo para correr cualquier cosa:
+#   tocar solo pauta significaba esperar los Excel de matriculas y de contact
+#   details. Ahora cada etapa es autosuficiente -- "python main.py --solo pauta"
+#   baja sus tres Excel y corre, sin nada mas.
+#
+# EL COSTO, dicho de frente: antes era UN login a SharePoint para todo; ahora es
+#   uno por automatizacion que lo necesite. Es el precio de que cada una corra
+#   sola. Con --paralelo alto son varios logins simultaneos con la misma cuenta
+#   de servicio: si SharePoint empieza a rechazarlos, bajar el paralelismo.
+#
+# Dos etapas no declaran nada aca porque sus scripts se autoabastecen:
+#   recibos          busca y baja de SharePoint el archivo mas reciente que
+#                    contenga "recibos" (nombre variable: no se puede declarar).
+#   metas_generales  baja sus Excel del Landing de S3 (S3_LANDING en el script).
+insumos:
+
+  por_etapa:
+
+    # ------------------------------------------------------- contact_details
+    # Los tres anuales. Cuales se bajan de verdad lo decide el plan incremental
+    # (ver opciones.contact_details_incremental): los anios cerrados se reusan
+    # del parquet de S3 y su Excel NO se baja.
+    contact_details:
+      sharepoint:
+        - carpeta: leads
+          archivo: "ContactDetails_2024.xlsx"
+          destino: "medallion/ContactDetails_2024.xlsx"
+        - carpeta: leads
+          archivo: "ContactDetails_2025.xlsx"
+          destino: "medallion/ContactDetails_2025.xlsx"
+        - carpeta: leads
+          archivo: "ContactDetails_2026.xlsx"
+          destino: "medallion/ContactDetails_2026.xlsx"
+      s3:
+        - key: "Dim/Calendario/Calendario.parquet"
+          destino: "medallion/Calendario.parquet"
+
+    # ------------------------------------------------------- recibos
+    # Sin insumos declarados: recibos_bronze.py hace el login y busca el
+    # archivo mas reciente el mismo (TERMINO = "recibos", hasta 2 subcarpetas).
+    recibos: {}
+
+    # ------------------------------------------------------- pauta
+    # Un Excel por canal + la TRM. El silver de pauta lee de cada Excel la hoja
+    # "Config" (bolsa IVA/CAC + Campania->Programa), que el Bronze no arrastra.
+    pauta:
+      sharepoint:
+        - carpeta: pauta_facebook
+          archivo: "Facebook.xlsx"
+          destino: "medallion/Facebook.xlsx"
+        - carpeta: pauta_google
+          archivo: "Google.xlsx"
+          destino: "medallion/Google.xlsx"
+        - carpeta: pauta_tiktok
+          archivo: "Tiktok.xlsx"
+          destino: "medallion/Tiktok.xlsx"
+        # La TRM sale de SharePoint y NO de Dim/TRM en S3: la de SharePoint va
+        # adelante (al 3-nov-2026 era del 29-oct contra el 21-oct de S3). Es el
+        # Excel que mantiene el equipo, asi que es la fuente.
+        - carpeta: automatizaciones
+          archivo: "Estandarizacion_TRM.xlsx"
+          destino: "medallion/Estandarizacion_TRM.xlsx"
+
+    # ------------------------------------------------------- matriculas
+    # Los 4 Consolidado. Tres se convierten a parquet porque metas.py los lee
+    # asi (RUTA_MATRICULAS_MES, RUTA_REGION_*) aunque en SharePoint sean .xlsx.
+    matriculas:
+      sharepoint:
+        - carpeta: matriculas
+          archivo: "Consolidado Matrículas Cohorte.xlsx"
+          destino: "medallion/Consolidado Matrículas Cohorte.xlsx"
+        - carpeta: matriculas
+          archivo: "Consolidado Matrículas Mes.xlsx"
+          destino: "medallion/Consolidado Matrículas Mes.xlsx"
+        - carpeta: matriculas
+          archivo: "Consolidado Matrículas Cohorte Región.xlsx"
+          destino: "medallion/Consolidado Matrículas Cohorte Región.xlsx"
+        - carpeta: matriculas
+          archivo: "Consolidado Matrículas Mes Región.xlsx"
+          destino: "medallion/Consolidado Matrículas Mes Región.xlsx"
+      excel_a_parquet:
+        - "Consolidado Matrículas Mes.xlsx"
+        - "Consolidado Matrículas Cohorte Región.xlsx"
+        - "Consolidado Matrículas Mes Región.xlsx"
+
+    # ------------------------------------------------------- leads
+    leads:
+      sharepoint:
+        - carpeta: leads
+          archivo: "Clever.xlsx"
+          destino: "medallion/Clever.xlsx"
+        - carpeta: leads
+          archivo: "Referidos.xlsx"
+          destino: "medallion/Referidos.xlsx"
+      s3:
+        # Consolidado Leads.py lo pide como "../metas/Historico Metas.xlsx".
+        # Se toma el de Dana/: lo REGENERA la etapa metas_generales de este
+        # flujo, asi que leads consume la misma linea que el flujo publica.
+        - key: "Gold/Metas/Dana/Historico Metas.xlsx"
+          destino: "metas/Historico Metas.xlsx"
+        - key: "Dim/Calendario/Calendario.parquet"
+          destino: "Bases Parquet/Calendario.parquet"
+        - key: "Dim/Programas/Dim_Programas.parquet"
+          destino: "Bases Parquet/Dim_Programas.parquet"
+
+    # ------------------------------------------------------- metas_generales
+    # Sin insumos declarados: bajar_insumos_de_s3() del script trae de
+    # Landing/Metas la proyeccion, la meta de ingresos, las planeaciones, el
+    # "Historico Metas.xlsx" DE ENTRADA (el de Growth) y la matriz de aperturas.
+    #
+    # >>> La ENTRADA tiene que seguir siendo la de Landing. <<< Si se la apunta
+    # a su propia salida de Gold, la etapa se lee a si misma y borra ACTIVO
+    # LEADS para siempre.
+    metas_generales: {}
+
+    # ------------------------------------------------------- metas
+    # Declara tambien lo que ya bajaron leads y pauta: las descargas son
+    # idempotentes (ya_esta() saltea lo presente), y asi "metas" no se cae si
+    # se corre sola con el workspace a medias.
+    #
+    # Lo que NO declara son los Consolidado Matriculas en parquet: los produce
+    # la etapa matriculas, de la que metas depende. Declararlos aca significaria
+    # re-bajar los 4 Excel grandes. Si faltan, el chequeo de insumos de la
+    # etapa lo dice y hay que correr matriculas.
+    metas:
+      sharepoint:
+        - carpeta: automatizaciones
+          archivo: "CPL_Clever.xlsx"
+          destino: "medallion/CPL_Clever.xlsx"
+        - carpeta: automatizaciones
+          archivo: "Estandarizacion_TRM.xlsx"
+          destino: "medallion/Estandarizacion_TRM.xlsx"
+        - carpeta: leads
+          archivo: "Clever.xlsx"
+          destino: "medallion/Clever.xlsx"
+      s3:
+        - key: "Gold/Metas/Dana/Historico Metas.xlsx"
+          destino: "medallion/Historico Metas.xlsx"
+        - key: "Dim/Fechas/Fechas_Cohortes.xlsx"
+          destino: "medallion/Copia de Fechas de inicio  y fin cohortes .xlsx"
+        - key: "Dim/Calendario/Calendario.parquet"
+          destino: "medallion/Calendario.parquet"
+        - key: "Dim/Calendario/Calendario.parquet"
+          destino: "Bases Parquet/Calendario.parquet"
+
+  # Silver de pauta: metas.py los lee de DIR_SILVER_PAUTA = "./Silver".
+  # Se bajan los de Dana/ (los que produce la etapa pauta), no los de la raiz.
+  # Es solo una semilla para corridas con --skip pauta; cuando pauta corre,
+  # ella misma deja los Silver en medallion/Silver/.
+  pauta_canales: ["Facebook", "Google", "Tiktok"]
+  pauta_key: "Silver/Pauta/Dana/{canal}_Silver.parquet"
+  pauta_destino: "medallion/Silver/{canal}_Silver.parquet"
+
+  # Recibos.parquet que consume el bronze de matriculas para enriquecer con
+  # N_Cedula / Email_Recibos. Ahora apunta a Dana/: lo produce la etapa
+  # "recibos" de este flujo, de la que matriculas depende.
+  recibos_key: "Bronze/Recibos/Dana/Recibos.parquet"
+
+# =============================================================================
+# SALIDAS — todo bajo Dana/, para no mezclarse con las otras fuentes del
+# mismo dato. Las rutas RAIZ (sin Dana/) son las que lee el CAC: este flujo
+# NO las toca ni las actualiza.
+# =============================================================================
+salidas:
+
+  # Recibos: lo produce la etapa 'recibos' (antes este flujo solo lo LEIA de la
+  # ruta raiz). El bronze de matriculas lo consume -- ver insumos.recibos_key,
+  # que apunta a esta misma clave.
+  recibos:
+    bronze: "Bronze/Recibos/Dana/Recibos.parquet"
+
+  # metas_generales: OTRA automatizacion, independiente de metas.py.
+  # Su "historico" es el Historico Metas.xlsx REGENERADO (la salida), que
+  # despues consumen 'leads' y 'metas'. La ENTRADA de esta etapa sigue siendo
+  # la de Landing/Metas y no se toca -- ver insumos.por_etapa.metas_generales.
+  metas_generales:
+    canal_mes:     "Gold/Metas/Dana/metas_canal.parquet"
+    canal_cohorte: "Gold/Metas/Dana/metas_canal_cohorte.parquet"
+    historico:     "Gold/Metas/Dana/Historico Metas.xlsx"
+
+  matriculas:
+    bronze_cohorte: "Bronze/Matriculas/Dana/Matriculas.parquet"
+    bronze_mes:     "Bronze/Matriculas/Dana/Matriculas_Mes.parquet"
+    silver_cohorte: "Silver/Matriculas/Dana/Matriculas_Validadas.parquet"
+    silver_mes:     "Silver/Matriculas/Dana/Matriculas_Mes_Validadas.parquet"
+
+  contact_details:
+    bronze: "Bronze/Contact Details/Dana/Contact_Details_Consolidado.parquet"
+    silver: "Silver/Contact Details/Dana/Contact_Details_Consolidado.parquet"
+    # El silver del pipeline calcula y sube SIEMPRE dos salidas: seguimiento
+    # (2024-2026) e historico (2022-2026). Su main() no tiene flag para saltar
+    # el historico, asi que hay que redirigirlo tambien o termina escribiendo
+    # en la ruta RAIZ. C Primario no lo consume -- queda como subproducto.
+    historico_silver: "Silver/Contact Details/Dana/Historico_Leads.parquet"
+    # Se LEE de la raiz (este flujo no lo produce: el bronze corre con
+    # GENERAR_HISTORICO = False).
+    historico_bronze_lectura: "Bronze/Contact Details/Historico_Leads.parquet"
+
+  leads:
+    consolidado: "Silver/Leads/Dana/Consolidado_Leads.parquet"
+
+  # metas es la etapa FINAL y publica TODO lo que genera metas.py, no solo el
+  # consolidado. Antes se subian 2 de 7 salidas y las otras 5 quedaban en el
+  # workspace, invisibles para el tablero.
+  #   mes / cohorte            -> el consolidado (mes tambien es INSUMO de la
+  #                               proxima corrida: ver etapa_metas.py)
+  #   mes_bi / cohorte_bi      -> las versiones para el tablero
+  #   canal_mes / canal_cohorte-> metas abiertas por canal
+  #   inversion_excel          -> el prorrateo de inversion por canal
+  metas:
+    mes:           "Gold/Metas/Dana/consolidado_metas_mes.parquet"
+    cohorte:       "Gold/Metas/Dana/consolidado_metas_cohorte.parquet"
+    mes_bi:        "Gold/Metas/Dana/metas_mes_bi.parquet"
+    cohorte_bi:    "Gold/Metas/Dana/metas_cohorte_bi.parquet"
+    canal_mes:     "Gold/Metas/Dana/metas_por_canal_mes.parquet"
+    canal_cohorte: "Gold/Metas/Dana/metas_por_canal_cohorte.parquet"
+    inversion_excel: "Gold/Metas/Dana/Inversion_Prorrateo_Por_Canal.xlsx"
+
+  # Pauta: un parquet por canal, bronze y silver. Solo los 3 canales vivos.
+  pauta:
+    canales: ["Facebook", "Google", "Tiktok"]
+    bronze: "Bronze/Pauta/Dana/{canal}_Bronze.parquet"
+    silver: "Silver/Pauta/Dana/{canal}_Silver.parquet"
+
+  # Los Consolidado Matriculas: se bajan de SharePoint y se convierten a
+  # parquet porque metas.py los lee asi. Antes quedaban solo en el workspace;
+  # ahora se publican, para que C Primario (y cualquier otro consumidor) los
+  # tome de S3 y no de una copia local.
+  consolidados:
+    "Consolidado Matrículas Mes":
+      local: "medallion/Consolidado Matrículas Mes.parquet"
+      key:   "Silver/Matriculas/Dana/Consolidado_Matriculas_Mes.parquet"
+    "Consolidado Matrículas Cohorte Región":
+      local: "medallion/Consolidado Matrículas Cohorte Región.parquet"
+      key:   "Silver/Matriculas/Dana/Consolidado_Matriculas_Cohorte_Region.parquet"
+    "Consolidado Matrículas Mes Región":
+      local: "medallion/Consolidado Matrículas Mes Región.parquet"
+      key:   "Silver/Matriculas/Dana/Consolidado_Matriculas_Mes_Region.parquet"
+
+# =============================================================================
+# RESUMEN — rutas propias de cada equipo (opcional)
+# =============================================================================
+# resumen.py mira fuentes que NO produce este pipeline, algunas de las cuales
+# viven en una carpeta local distinta en cada maquina. Van aca y no escritas en
+# el codigo: asi la carpeta se puede copiar a otra PC sin arrastrar la ruta de
+# nadie. Lo que quede vacio se omite del reporte en vez de inventar una fila.
+resumen:
+  rutas_locales:
+    planeacion_diaria: ""
+
+opciones:
+  # Backup del objeto anterior en <prefijo>/_backups/<nombre>_<ts>.parquet
+  hacer_backup: true
+
+  # --- Contact Details incremental por anio --------------------------------
+  # 2024 y 2025 son anios CERRADOS: su contenido no cambia mas. Con esto
+  # prendido el flujo baja el consolidado que ya esta en S3, mira que anios
+  # trae, y reusa de ahi los cerrados; de SharePoint baja solo el Excel del
+  # anio vivo. Ahorra ~480 MB de descarga y el pico de memoria de parsear dos
+  # Excel de 230-280 MB que iban a dar exactamente lo ya guardado.
+  # El resultado es identico: el bronze concatena las mismas filas.
+  # Para forzar la lectura de los tres Excel: main.py --cd-completo
+  contact_details_incremental: true
+  # El anio que todavia recibe datos. Se relee SIEMPRE de Excel.
+  # ACTUALIZAR EN ENERO: en 2027 esto pasa a 2027 y hay que agregar
+  # ContactDetails_2027.xlsx a insumos.sharepoint y a hojas_contact_details.
+  contact_details_anio_vivo: 2026
+  # Reusar lo ya descargado en el workspace en vez de volver a bajarlo.
+  # Clave para iterar sin re-bajar los 756 MB de Contact Details.
+  reusar_descargas: true
+  # Hojas de los Excel de Contact Details (las espera contact_details_bronze)
+  hojas_contact_details:
+    "ContactDetails_2024.xlsx": "Leads ContactDetails 2024"
+    "ContactDetails_2025.xlsx": "Leads ContactDetails 2025"
+    "ContactDetails_2026.xlsx": "Leads ContactDetails 2026"
+  # Hojas de los Consolidado Matriculas. OJO: Cohorte usa "Hoja 1" CON espacio
+  # y Mes usa "Hoja1" SIN espacio -- asi estan en el origen.
+  hojas_matriculas:
+    "Consolidado Matrículas Cohorte.xlsx": "Hoja 1"
+    "Consolidado Matrículas Mes.xlsx": "Hoja1"

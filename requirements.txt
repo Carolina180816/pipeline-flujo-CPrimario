@@ -1,0 +1,20 @@
+# Pipeline UMV Dana
+# Instalar con:  pip install -r requirements.txt
+# Y una sola vez:  playwright install chromium
+polars>=1.0
+pandas>=2.0
+pyarrow>=15.0
+openpyxl>=3.1
+fastexcel>=0.10
+boto3>=1.34
+# Viene con boto3, pero el codigo lo importa directo
+# (from botocore.config import Config, para los reintentos del
+# cliente de S3), asi que se declara en vez de darlo por sentado.
+botocore>=1.34
+playwright>=1.40
+PyYAML>=6.0
+duckdb>=0.10
+numpy>=1.26
+# Interfaz de escritorio (tablero.py). Es tkinter por debajo:
+# no arrastra Qt ni un navegador. Sin esto el flujo corre igual por consola.
+customtkinter>=5.2

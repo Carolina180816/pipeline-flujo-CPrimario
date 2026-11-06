@@ -1,0 +1,33 @@
+# ============================================================================
+#  Pipeline UMV Dana — que NO se versiona
+# ============================================================================
+
+# Credenciales: nunca.
+.env
+
+# El workspace se regenera solo y pesa ~700 MB - 1,1 GB.
+_workspace/
+_cache/
+
+# Backups con timestamp que dejan los cambios a mano.
+_bak_*/
+
+# Preferencias locales de la interfaz (seleccion de etapas, paralelismo).
+_tablero_prefs.json
+
+__pycache__/
+*.pyc
+*.pyo
+
+# ---------------------------------------------------------------------------
+# DATOS. Nada de esto entra al repo, y no es solo por tamanio:
+# los recibos y los contact details traen PII (cedula, nombre, correo).
+# El caso que lo motivo: recibos_bronze.py deja un
+# recibos_descartados_<ts>.csv de auditoria JUNTO AL SCRIPT, o sea dentro de
+# vendor/, y por eso se colaba al staging.
+# ---------------------------------------------------------------------------
+*.parquet
+*.xlsx
+*.xlsm
+*.xls
+*.csv
