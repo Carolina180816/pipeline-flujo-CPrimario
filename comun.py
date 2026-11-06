@@ -26,6 +26,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -39,7 +41,104 @@ RUTA_CONFIG = DIR_FLUJO / "config.yaml"
 
 LOGIN_TIMEOUT_MS = 60_000
 API_TIMEOUT_MS = 120_000
-DOWNLOAD_TIMEOUT_MS = 0  # sin limite: los ContactDetails pesan ~260 MB cada uno
+
+# OJO: esto era 0 ("sin limite") y fue un error.
+#
+# Un 0 significa que una descarga estancada no falla NUNCA: la etapa se queda
+# esperando para siempre, sin imprimir una sola linea, y en la interfaz se ve
+# igual que un cuelgue. Paso el 5-nov-2026 con contact_details y metas: el log
+# llegaba hasta el login y ahi se quedaba.
+#
+# Ahora hay un techo finito y generoso. Un ContactDetails de ~280 MB por la
+# APIRequestContext de Playwright tarda varios minutos, asi que 20 minutos por
+# archivo da margen de sobra y a la vez garantiza que un estancamiento termine
+# en un error claro en vez de en un "pensando" eterno.
+#
+# Se puede subir (o volver a 0, a sabiendas) con SP_DOWNLOAD_TIMEOUT_MS.
+DOWNLOAD_TIMEOUT_MS = int(os.getenv("SP_DOWNLOAD_TIMEOUT_MS", str(20 * 60_000)))
+
+# Cada cuanto avisar que una operacion larga sigue viva. Ver Latido.
+LATIDO_SEGUNDOS = int(os.getenv("LATIDO_SEGUNDOS", "20"))
+
+
+class Latido:
+    """Imprime una linea cada LATIDO_SEGUNDOS mientras dura algo lento.
+
+    POR QUE EXISTE
+    --------------
+    Bajar un Excel de 280 MB no imprime NADA hasta que termina: el `print` del
+    "[OK]" viene despues de tener los bytes. En consola eso se tolera; en la
+    interfaz, que solo muestra lineas de log, se ve exactamente igual que un
+    proceso colgado -- y fue lo que se reporto.
+
+    No es una barra de progreso: la APIRequestContext de Playwright entrega el
+    cuerpo de una sola vez (`body()`), asi que no hay bytes parciales que
+    contar. Lo que si se puede afirmar con honestidad es "sigue andando, van N
+    segundos", y eso es suficiente para distinguir lento de colgado.
+
+    Corre en un hilo aparte y escribe por stdout como todo lo demas, asi que
+    las lineas salen por el mismo pipe que lee la interfaz."""
+
+    def __init__(self, etiqueta: str, cada: int = LATIDO_SEGUNDOS):
+        self.etiqueta = etiqueta
+        self.cada = max(1, cada)
+        self._parar = threading.Event()
+        self._hilo: threading.Thread | None = None
+
+    def __enter__(self):
+        t0 = time.time()
+
+        def latir():
+            # wait() devuelve True cuando lo frenaron: sale sin imprimir de mas.
+            while not self._parar.wait(self.cada):
+                print("      ... {} sigue en curso ({:.0f}s)".format(
+                    self.etiqueta, time.time() - t0), flush=True)
+
+        self._hilo = threading.Thread(target=latir, daemon=True)
+        self._hilo.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._parar.set()
+        if self._hilo:
+            self._hilo.join(timeout=2)
+        return False
+
+
+# =============================================================================
+# 0. COMO SE INVOCA PYTHON EN ESTA MAQUINA
+# =============================================================================
+# Para EJECUTAR siempre se usa sys.executable, que es el interprete que ya esta
+# corriendo: no hay que adivinar nada. Esto es solo para los MENSAJES de ayuda
+# ("corre: python vendorizar.py"): en una PC donde python.exe no esta en el PATH
+# y solo quedo el lanzador "py", ese mensaje manda a la persona a un comando que
+# no existe.
+_CMD_PY = None
+
+
+def comando_python() -> str:
+    """"python", "py -3" o la ruta del interprete actual: lo que de verdad
+    funciona en esta maquina. Para armar mensajes, no para ejecutar.
+
+    Se prueba ejecutando y no con which/where porque en Windows suele haber un
+    stub de la Microsoft Store llamado python.exe que no corre nada."""
+    global _CMD_PY
+    if _CMD_PY is not None:
+        return _CMD_PY
+
+    import subprocess
+    for cand in (["python"], ["py", "-3"]):
+        try:
+            r = subprocess.run(cand + ["-c", "import sys"],
+                               capture_output=True, timeout=10)
+            if r.returncode == 0:
+                _CMD_PY = " ".join(cand)
+                return _CMD_PY
+        except Exception:
+            continue
+    # Ninguno en el PATH: la ruta absoluta siempre funciona.
+    _CMD_PY = sys.executable
+    return _CMD_PY
 
 
 # =============================================================================
@@ -219,17 +318,26 @@ async def _descargar_lote_async(cfg: dict, pedidos: list[tuple[str, str, Path]])
             # perderlo por un nombre mal escrito obliga a repetir todo. Se
             # acumulan los errores y se reportan juntos al final.
             errores = []
-            for carpeta, nombre, destino in pedidos:
+            for i, (carpeta, nombre, destino) in enumerate(pedidos, 1):
+                # Se avisa ANTES de empezar: el "[OK]" de abajo solo sale
+                # cuando los bytes ya estan, y con un Excel grande eso son
+                # varios minutos de silencio que parecen un cuelgue.
+                print("      [{}/{}] bajando {} ...".format(i, len(pedidos), nombre),
+                      flush=True)
+                t0 = time.time()
                 try:
-                    data, modificado = await _bajar_uno(req, sp["web_url"], carpeta, nombre)
+                    with Latido(nombre):
+                        data, modificado = await _bajar_uno(
+                            req, sp["web_url"], carpeta, nombre)
                 except Exception as e:
                     print("      [ERROR] {}: {}".format(nombre, e), file=sys.stderr)
                     errores.append(nombre)
                     continue
                 destino.parent.mkdir(parents=True, exist_ok=True)
                 destino.write_bytes(data)
-                print("      [OK] {:<46} {:>8.1f} MB  (SP {})".format(
-                    nombre[:46], len(data) / 1048576, modificado))
+                print("      [OK] {:<40} {:>8.1f} MB en {:>5.0f}s  (SP {})".format(
+                    nombre[:40], len(data) / 1048576, time.time() - t0, modificado),
+                    flush=True)
             if errores:
                 raise RuntimeError("no se pudieron bajar: {}".format(errores))
         finally:
@@ -407,7 +515,8 @@ def importar_vendor(subdir: str, modulo: str):
     if not (DIR_VENDOR / subdir / "{}.py".format(modulo)).exists():
         raise SystemExit(
             "\n  ERROR: falta vendor/{}/{}.py\n"
-            "  Corre primero:  python vendorizar.py".format(subdir, modulo))
+            "  Corre primero:  {} vendorizar.py".format(
+                subdir, modulo, comando_python()))
     return __import__(modulo)
 
 

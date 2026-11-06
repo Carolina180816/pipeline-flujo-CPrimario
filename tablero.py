@@ -77,11 +77,14 @@ sys.path.insert(0, str(DIR_FLUJO))
 try:
     import customtkinter as ctk
 except ImportError:                                            # pragma: no cover
+    # Este mensaje no puede usar comun.comando_python(): comun se importa
+    # abajo. Asi que se nombran las dos formas a mano.
     sys.exit(
         "\n  Falta customtkinter (es lo que le da el aspecto a la ventana).\n\n"
-        "      pip install customtkinter\n\n"
+        "      pip install customtkinter\n"
+        "      (si no tenes 'python' en el PATH:  py -3 -m pip install customtkinter)\n\n"
         "  O corre el pipeline por consola, que no necesita nada de esto:\n"
-        "      python main.py --paralelo 4\n")
+        "      python main.py --paralelo 4        (o:  py -3 main.py --paralelo 4)\n")
 
 import comun                                                   # noqa: E402
 import main as flujo                                           # noqa: E402
@@ -275,7 +278,8 @@ def revisar_entorno(cfg: dict | None, error_cfg: str | None) -> list[dict]:
                 "nivel": "falla", "titulo": "Lógica vendorizada (vendor/)",
                 "detalle": "{} de {} archivos presentes. Falta: {}".format(
                     total - len(faltan), total, ", ".join(faltan[:4])),
-                "remedio": "python vendorizar.py   (necesita los repos de origen al lado)"})
+                "remedio": "{} vendorizar.py   (necesita los repos de origen al lado)"
+                            .format(comun.comando_python())})
         else:
             checks.append({
                 "nivel": "ok", "titulo": "Lógica vendorizada (vendor/)",
@@ -286,7 +290,7 @@ def revisar_entorno(cfg: dict | None, error_cfg: str | None) -> list[dict]:
         checks.append({
             "nivel": "aviso", "titulo": "Lógica vendorizada (vendor/)",
             "detalle": "no se pudo verificar: {}".format(e),
-            "remedio": "python vendorizar.py --verificar"})
+            "remedio": "{} vendorizar.py --verificar".format(comun.comando_python())})
 
     # --- dependencias -----------------------------------------------------
     requeridas = ["polars", "pandas", "pyarrow", "openpyxl", "fastexcel",

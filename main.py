@@ -66,6 +66,11 @@ exportar al entorno, que gana sobre el .env y sobre config.yaml:
     SP_USER  SP_PASS
 
 USO
+    Donde dice "python", en Windows sirve igual "py -3": los lanzadores
+    (ejecutar.bat / ejecutar.sh) detectan cual de los dos hay y usan ese.
+    Y para lanzar sus propias etapas el codigo usa sys.executable, o sea
+    el interprete que ya esta corriendo -- nunca adivina un nombre.
+
     python main.py                          # el plan completo, secuencial
     python main.py --paralelo 4             # lo independiente, en paralelo
     python main.py --gui                    # la interfaz de escritorio

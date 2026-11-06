@@ -54,7 +54,8 @@ def correr(cfg: dict, ws: Path) -> bool:
     destino = base / SCRIPT_REL
     if not origen.exists():
         print("      [ERROR] falta vendor/medallion/{}\n"
-              "      Corre: python vendorizar.py".format(SCRIPT_REL), file=sys.stderr)
+              "      Corre: {} vendorizar.py".format(
+                  SCRIPT_REL, comun.comando_python()), file=sys.stderr)
         return False
     destino.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(origen, destino)

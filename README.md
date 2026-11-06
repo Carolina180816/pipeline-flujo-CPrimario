@@ -345,6 +345,14 @@ Y después `ejecutar.bat` (doble click) o `python main.py --paralelo 4`.
 
 **Requisitos:** Python **3.11 o superior**, y red hacia SharePoint y S3.
 
+**Si no tenés `python` en el PATH**, no importa: los lanzadores detectan el
+intérprete probándolo, y si `python` no responde usan `py -3` (el launcher de
+Windows, que es lo que queda cuando se instala sin marcar "Add python.exe to
+PATH"). La detección se hace **ejecutando**, no con `where`, porque Windows
+suele traer un stub de la Microsoft Store llamado `python.exe` que no corre nada
+y abre la tienda. Para lanzar sus propias etapas el código usa `sys.executable`
+—el intérprete que ya está corriendo—, así que nunca adivina un nombre.
+
 **Si copiás la carpeta a mano** en vez de clonar, dejá afuera `_workspace/`
 (~700 MB, se regenera solo), `_bak_*/` y `__pycache__/`. Lo útil son ~600 KB de
 código más `vendor/`.
@@ -390,6 +398,14 @@ de origen. No lleva secretos — `vendorizar.py` los borra al copiar.
 ---
 
 ## Cosas que conviene saber
+
+**Las descargas de SharePoint tienen techo y avisan que siguen vivas.**
+Bajar un Excel de ~280 MB por la API de Playwright tarda varios minutos y no
+imprime nada hasta terminar, así que en la interfaz se veía igual que un
+cuelgue — y encima el timeout estaba en `0`, o sea *sin límite*: una descarga
+estancada no fallaba nunca. Ahora hay un tope finito (20 min por archivo,
+`SP_DOWNLOAD_TIMEOUT_MS`) y un latido que imprime `... sigue en curso (Ns)` cada
+20 segundos (`LATIDO_SEGUNDOS`). Lento y colgado ya se distinguen.
 
 **`metas.py` lee su propia salida previa.** `RUTA_METAS_MES_IN` apunta a
 `consolidado_metas_mes.parquet`, el mismo archivo que escribe: el cálculo es
