@@ -324,6 +324,9 @@ salidas:
 # viven en una carpeta local distinta en cada maquina. Van aca y no escritas en
 # el codigo: asi la carpeta se puede copiar a otra PC sin arrastrar la ruta de
 # nadie. Lo que quede vacio se omite del reporte en vez de inventar una fila.
+# Al 6-nov-2026 NINGUNA fuente usa esto: todas las que resumen.py mira estan en
+# S3. Queda como punto de extension para cuando aparezca una que solo exista en
+# el disco de un equipo.
 resumen:
   rutas_locales:
     planeacion_diaria: ""

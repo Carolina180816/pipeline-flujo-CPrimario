@@ -110,19 +110,27 @@ FUENTES = [
          s3="Silver/Pauta/Tiktok_Silver.parquet", dias_ok=4),
 
     # --- fuera del alcance: se actualizan a mano --------------------------
-    dict(nombre="Inscripciones (SIU)", tipo="manual",
-         ruta_local="SIU/Silver/Inscripciones_Cohorte_Silver.parquet"),
-    dict(nombre="Funnel", tipo="manual", ruta_local="Funnel.xlsx"),
+    # Estas NO las produce el pipeline, pero todas estan EN S3, asi que se
+    # miran ahi y no en una carpeta local. Antes varias apuntaban al disco de
+    # una maquina puntual (incluido un "C:/Users/<alguien>/Downloads/..."), lo
+    # que en otra PC daba filas con el usuario de otro y un "NO ESTA" que no
+    # significaba nada.
+    dict(nombre="Inscripciones cohorte (SIU)", tipo="manual",
+         s3="Silver/SIU/Inscripciones_Cohorte_Silver.parquet", dias_ok=None),
+    dict(nombre="Inscripciones mensual (SIU)", tipo="manual",
+         s3="Silver/SIU/Inscripciones_Mensual_Silver.parquet", dias_ok=None),
     dict(nombre="Admitidos", tipo="manual",
-         ruta_local="Nueva Medallion/admitidos_consolidado.parquet"),
+         s3="Silver/Admitidos/admitidos_consolidado.parquet", dias_ok=None),
     dict(nombre="Fechas de cohortes", tipo="manual",
          s3="Dim/Fechas/Fechas_Cohortes.xlsx", dias_ok=None),
-    # Ruta de una maquina puntual: va por config, no escrita aca. Antes era un
-    # "C:/Users/<alguien>/Downloads/..." hardcodeado, que en otra PC dejaba una
-    # fila con el usuario de otro y un "NO ESTA" que no significaba nada. Si no
-    # esta en config.yaml (resumen.rutas_locales), la fila se omite.
+    # Subidas el 6-nov-2026: antes solo existian en disco local, asi que nadie
+    # mas que esa PC podia leerlas. Van en Landing/<Tema>/ porque son insumos
+    # que deposita una persona, no dimensiones de referencia (traen valores
+    # medidos: matriculas proyectadas por dia, y valor por etapa del funnel).
+    dict(nombre="Funnel", tipo="manual",
+         s3="Landing/Funnel/Funnel.xlsx", dias_ok=None),
     dict(nombre="Planeacion diaria", tipo="manual",
-         ruta_cfg="planeacion_diaria"),
+         s3="Landing/Planeacion/Planeacion_Diaria.xlsx", dias_ok=None),
 ]
 
 
