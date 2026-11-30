@@ -35,6 +35,8 @@ from pathlib import Path
 
 import polars as pl
 
+from Common import homologacion as hom
+
 # ──────────────────────────────────────────────────────────────────────────
 # CONFIG
 # ──────────────────────────────────────────────────────────────────────────
@@ -209,7 +211,10 @@ EXCLUIR_CANAL_POR_FUENTE = {
 VIGENCIA_CANALES = [
     # Deja de contabilizarse desde enero 2024.
     {"canal": "Organico Uniminuto", "desde": None, "hasta": "2023-12-31"},
-    # Canal activo solo en esa ventana.
+    # LinkedIn arranca en mayo 2024 y NO tiene cierre. La ventana se cerro en
+    # "2024-10-31" el 8-nov-2026 y eso saco del conteo leads posteriores que
+    # siempre habian contado (5 en cohortes cerradas: SEP_25, NOV_25, CH 4_26
+    # y dos en CH 5_26). Reabierta el 24-nov-2026 para que la historia cuadre.
     {"canal": "LinkedIn", "desde": "2024-05-01", "hasta": None},
     # Excepción documentada: solo octubre y noviembre de 2024.
     # Referidos por Contact Details existe SOLO desde octubre 2025; antes de esa
@@ -491,6 +496,12 @@ def _a_fecha(col: str) -> pl.Expr:
 def cargar_contact_details(path: Path) -> pl.LazyFrame:
     lf = pl.scan_parquet(path)
     columnas = lf.collect_schema().names()
+
+    # NO filtrar por "Canal_en_vigencia". El silver dejo de emitir esa columna
+    # (24-nov-2026) justo porque reclasificaba canales y movia historia cerrada.
+    # El filtro estaba escrito a la defensiva -- "si la columna existe" -- y por
+    # eso se activo solo el dia que el silver empezo a producirla, sin que nadie
+    # tocara este archivo. La exclusion correcta es EXCLUIR_CANALES, mas abajo.
 
     if FILTRAR_DATOS_COMPLETOS:
         lf = lf.filter(pl.col(COL_DATOS_COMPLETOS) == VALOR_DATOS_COMPLETOS)
@@ -1003,7 +1014,7 @@ def construir_consolidado(
     df = agregar_validacion_registros(df)
     df = filtrar_repetidos_contact_details(df)
     _reporte_aperturas(df, aperturas)
-    return df
+    return hom.agregar_origen_homologado(hom.homologar_canal(df, "Canal", reportar=False)[0])
 
 
 def _reporte_aperturas(df: pl.DataFrame, aperturas: pl.DataFrame) -> None:

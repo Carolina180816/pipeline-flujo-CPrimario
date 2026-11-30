@@ -53,6 +53,28 @@ CD_EXCELS = [
     ("medallion/ContactDetails_2026.xlsx", "Leads ContactDetails 2026"),
 ]
 
+# Pauta: un Excel por canal, hoja "<Canal> General" -- asi los lee
+# vendor/medallion/Pauta/bronze.py (FUENTES). Los tres canales salen de
+# salidas.pauta.canales en config.yaml, no de una lista aparte.
+PAUTA_HOJA = "{canal} General"
+
+# La columna de coste CRUDA de cada canal, en su moneda. Importa aca porque es
+# la que delata un mes sin TRM: si hay coste y no quedo 'Importe gastado (COP)',
+# es que falta ese mes en Estandarizacion_TRM.xlsx. El silver lo avisa por
+# stderr mientras corre, pero ese aviso se pierde en el log.
+PAUTA_COL_COSTE = {
+    "Facebook": "Importe gastado (MXN)",
+    "Google":   "Coste",
+    "Tiktok":   "Coste",
+}
+
+# Valor que toma 'Programa' cuando la campania no esta en Config!I:J de su
+# Excel. Que sea > 0 es NORMAL y por eso se reporta sin fallar: Facebook
+# arrastra ~7.183 filas viejas (2021-06 a 2023-01) que son totales mensuales
+# por programa, de antes de que se trackeara a nivel de campania, y llegan al
+# bronze sin nombre de campania.
+PAUTA_FALLBACK_PROGRAMA = {"Facebook": "", "Google": "SIN CLASIFICAR", "Tiktok": ""}
+
 # Rutas RAIZ que el flujo NO debe tocar (son las que lee el CAC y los otros
 # consumidores). Relativas a aws.raiz.
 #
@@ -81,6 +103,25 @@ RUTAS_RAIZ = [
     "Gold/Metas/metas_canal.parquet",
     "Gold/Metas/Historico Metas.xlsx",
     "Gold/CAC/CAC_Prog_Canal_Mes_Dia.parquet",
+    # Pauta: el DAG de Airflow (scripts/pauta/pauta_silver.py, desde
+    # Landing/Costos) es OTRO pipeline y desde el 25-nov-2026 publica en
+    # Bronze|Silver/Costos/. La raiz Bronze|Silver/Pauta/ quedo CONGELADA con
+    # dato hasta el 27-oct; de ahi el CAC solo sigue leyendo LinkedIn, y los
+    # tres canales vivos los toma de Dana/. Esta etapa publica en
+    # Bronze|Silver/Pauta/Dana/ y no debe tocar nada de lo de abajo.
+    "Bronze/Costos/Facebook_Bronze.parquet",
+    "Bronze/Costos/Google_Bronze.parquet",
+    "Bronze/Costos/Tiktok_Bronze.parquet",
+    "Silver/Costos/Facebook_Silver.parquet",
+    "Silver/Costos/Google_Silver.parquet",
+    "Silver/Costos/Tiktok_Silver.parquet",
+    "Bronze/Pauta/Facebook_Bronze.parquet",
+    "Bronze/Pauta/Google_Bronze.parquet",
+    "Bronze/Pauta/Tiktok_Bronze.parquet",
+    "Silver/Pauta/Facebook_Silver.parquet",
+    "Silver/Pauta/Google_Silver.parquet",
+    "Silver/Pauta/Tiktok_Silver.parquet",
+    "Silver/Pauta/LinkedIn_Silver.parquet",
 ]
 
 
@@ -98,6 +139,32 @@ def _filas_excel(ruta: Path, hoja: str) -> int:
     n = ws.max_row
     wb.close()
     return (n - 1) if n else 0  # -1 por el encabezado
+
+
+def _filas_excel_con_dato(ruta: Path, hoja: str) -> int:
+    """Filas con AL MENOS una celda no vacia -- no max_row.
+
+    Para pauta max_row no sirve: la hoja arrastra una cola de filas formateadas
+    pero vacias que el bronze descarta, y eso se veia como una perdida enorme
+    que no existia (Tiktok: 30.436 segun max_row contra 4.393 reales, o sea un
+    -85% falso). Esto replica la regla del bronze
+    (filter(~pl.all_horizontal(pl.all().is_null()))), asi que la comparacion
+    queda contra lo que el bronze realmente promete conservar.
+
+    Diferencia conocida: el bronze aplica esa regla DESPUES de quedarse con las
+    columnas de CAMPOS, asi que una fila cuyo unico dato viva en una columna
+    descartada aqui cuenta y alla no. Por eso un delta pequenio se informa como
+    algo que mirar, no como perdida comprobada.
+    """
+    import openpyxl
+    wb = openpyxl.load_workbook(ruta, read_only=True)
+    ws = wb[hoja]
+    n = 0
+    for fila in ws.iter_rows(min_row=2, values_only=True):
+        if any(v is not None and str(v).strip() != "" for v in fila):
+            n += 1
+    wb.close()
+    return n
 
 
 def validar_salidas(cfg, s3, ws: Path) -> bool:
@@ -174,6 +241,106 @@ def validar_salidas(cfg, s3, ws: Path) -> bool:
     except Exception as e:
         print("   [ERROR] no pude leer el bronze de Dana/: {}".format(e))
         ok = False
+
+    # --- Pauta: un Excel por canal -> bronze -> silver -------------------
+    # Son TRES tramos y cada uno promete algo distinto, asi que se miran por
+    # separado en vez de comparar el Excel contra el silver de una:
+    #
+    #   Excel -> bronze   el bronze solo selecciona columnas crudas y descarta
+    #                     filas 100% vacias (la cola en blanco de la hoja). Puede
+    #                     PERDER filas, nunca inventarlas.
+    #   bronze -> silver  el silver no filtra nada: lee el bronze y le agrega
+    #                     columnas calculadas. Aca la igualdad es EXACTA, y una
+    #                     diferencia es una perdida real.
+    #   dentro del silver  las dos cosas que lo dejan mudo sin fallar -- un mes
+    #                     sin TRM (hay coste y no hay COP) y una campania que no
+    #                     esta en Config!I:J (Programa en el fallback).
+    #
+    # El conteo del Excel sale de ws.max_row, que INCLUYE las filas en blanco
+    # del final: por eso el delta Excel->bronze normalmente es negativo.
+    sal_p = cfg["salidas"]["pauta"]
+    for canal in sal_p.get("canales", []):
+        print("\n-- Pauta {} --".format(canal))
+        ok_canal = True
+
+        excel = ws / "medallion/{}.xlsx".format(canal)
+        hoja = PAUTA_HOJA.format(canal=canal)
+        if not excel.exists():
+            print("   [ERROR] falta la fuente medallion/{}.xlsx en el workspace".format(canal))
+            ok = False
+            continue
+        try:
+            n_excel = _filas_excel_con_dato(excel, hoja)
+        except KeyError:
+            print("   [ERROR] {} no tiene la hoja '{}'".format(excel.name, hoja))
+            ok = False
+            continue
+
+        try:
+            bro = _leer_s3(cfg, s3, sal_p["bronze"].format(canal=canal))
+            sil = _leer_s3(cfg, s3, sal_p["silver"].format(canal=canal))
+        except Exception as e:
+            print("   [ERROR] no pude leer el bronze/silver de {} en Dana/: {}".format(canal, e))
+            ok = False
+            continue
+
+        print("   SharePoint  {:<44} {:>9,} filas".format(
+            "{} [{}]".format(excel.name, hoja)[:44], n_excel))
+        print("   Dana/       {:<44} {:>9,} filas".format("bronze", bro.height))
+        print("   Dana/       {:<44} {:>9,} filas".format("silver", sil.height))
+
+        # Contra filas CON DATO el delta deberia ser 0: lo unico que el bronze
+        # bota son filas enteras vacias, y esas ya no se estan contando.
+        delta = bro.height - n_excel
+        pct = (delta / n_excel * 100) if n_excel else 0
+        print("   Excel->bronze {:>+7,}  ({:+.2f}%)".format(delta, pct))
+        if delta > 0:
+            print("   [REVISAR] el bronze trae MAS filas que la hoja: no puede inventarlas")
+            ok_canal = False
+        elif delta < 0:
+            print("   [REVISAR] el bronze solto {:,} filas que SI traian dato; mira si su "
+                  "unico valor estaba en una columna fuera de CAMPOS".format(-delta))
+            ok_canal = False
+
+        if sil.height != bro.height:
+            print("   [REVISAR] silver {:,} != bronze {:,} -- el silver no filtra filas, "
+                  "asi que la diferencia es una perdida real".format(sil.height, bro.height))
+            ok_canal = False
+
+        if "Fecha" in sil.columns:
+            f = sil["Fecha"].cast(pl.Date, strict=False)
+            print("   fechas      {} -> {}".format(f.min(), f.max()))
+        for c in ("Importe gastado (COP)", "Importe + IVA COP"):
+            if c in sil.columns:
+                print("   {:<21} {:>18,.0f}".format(
+                    c, sil[c].cast(pl.Float64, strict=False).sum() or 0))
+
+        # Mes sin TRM: hay coste en la moneda del canal y no quedo COP.
+        col_coste = PAUTA_COL_COSTE.get(canal)
+        if col_coste and col_coste in sil.columns and "Importe gastado (COP)" in sil.columns:
+            coste = pl.col(col_coste).cast(pl.Utf8).str.strip_chars()
+            sin_trm = sil.filter(
+                pl.col("Importe gastado (COP)").is_null()
+                & coste.is_not_null() & (coste != "")
+            ).height
+            if sin_trm:
+                print("   [REVISAR] {:,} filas con coste y sin COP -- falta la TRM de su mes "
+                      "en Estandarizacion_TRM.xlsx".format(sin_trm))
+                ok_canal = False
+
+        # Programa en el fallback: se informa, no falla (ver PAUTA_FALLBACK_PROGRAMA).
+        fallback = PAUTA_FALLBACK_PROGRAMA.get(canal, "")
+        if "Programa" in sil.columns and sil.height:
+            sin_prog = sil.filter(
+                pl.col("Programa").is_null() | (pl.col("Programa") == fallback)
+            ).height
+            print("   sin Programa  {:>7,}  ({:.2f}%)  fallback {!r}".format(
+                sin_prog, sin_prog / sil.height * 100, fallback))
+
+        if ok_canal:
+            print("   [OK] el bronze se explica por la hoja y el silver no perdio filas")
+        else:
+            ok = False
 
     return ok
 

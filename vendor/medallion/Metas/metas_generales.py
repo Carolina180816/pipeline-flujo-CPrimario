@@ -551,6 +551,66 @@ def _passthrough_del_historico(df: pd.DataFrame, ruta_hist: str, hoja: str,
     return df
 
 
+def _encabezados_landing(ruta_hist: str, hoja: str) -> list[str]:
+    """Nombres de columna, EN ORDEN, de una hoja del Historico de ENTRADA."""
+    p = Path(ruta_hist)
+    if not p.exists():
+        return []
+    try:
+        wb = load_workbook(p, read_only=True, data_only=True)
+        try:
+            # El nombre de hoja de Growth puede venir en otra caja ('Mes'/'mes')
+            real = next((h for h in wb.sheetnames
+                         if normalizar(h) == normalizar(hoja)), None)
+            if real is None:
+                return []
+            fila = next(wb[real].iter_rows(min_row=1, max_row=1, values_only=True), ())
+        finally:
+            wb.close()
+    except Exception as e:
+        print(f"      [aviso] no pude leer los encabezados de {p.name} "
+              f"hoja '{hoja}' ({e})", file=sys.stderr)
+        return []
+    return [str(c).strip() for c in fila if c is not None and str(c).strip()]
+
+
+def _alinear_con_landing(df: pd.DataFrame, ruta_hist: str, hoja: str,
+                         llaves: list[str]) -> pd.DataFrame:
+    """Deja `df` con EXACTAMENTE las columnas, y en el mismo orden, de la hoja
+    equivalente del Historico de ENTRADA (landing).
+
+    El orden de columnas de la salida no se escribe acá: se copia del archivo
+    de Growth. Hasta el 11-nov-2026 se armaba a mano ("llaves primero, el resto
+    como venía") y la salida de Gold NO coincidía con el landing: 'CR' quedaba
+    de última cuando en el landing va 7ª (después de Ingresos Región), y
+    'CPL ATL' / 'Inversión ATL' se pegaban al final en vez de ir detrás de
+    'CPL Referidos' / 'Inversión Referidos'. Un consumidor que lea por
+    POSICIÓN leía otra métrica.
+
+    Columnas del landing que no calculamos -> se crean vacías (mejor vacía que
+    ausente: el consumidor chequea presencia). Columnas nuestras que el landing
+    no tiene -> se descartan, avisando, porque la estructura manda."""
+    cols = _encabezados_landing(ruta_hist, hoja)
+    if not cols:
+        print(f"      [aviso] sin encabezados del landing para '{hoja}': se usa "
+              f"el orden interno (llaves primero)", file=sys.stderr)
+        resto = [c for c in df.columns if c not in llaves]
+        return df[[c for c in llaves if c in df.columns] + resto]
+
+    faltan = [c for c in cols if c not in df.columns]
+    sobran = [c for c in df.columns if c not in cols]
+    if faltan:
+        print(f"      [aviso] hoja '{hoja}': el landing trae {faltan} y acá no "
+              f"se calculan; se escriben vacías", file=sys.stderr)
+    if sobran:
+        print(f"      [aviso] hoja '{hoja}': {sobran} no están en el landing; "
+              f"se descartan para no alterar la estructura", file=sys.stderr)
+
+    out = df.reindex(columns=cols)
+    print(f"      hoja '{hoja}': {len(cols)} columnas alineadas con el landing")
+    return out
+
+
 def a_estructura_growth(df_cohorte: pd.DataFrame, df_mes: pd.DataFrame,
                         ruta_hist: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     """df_cohorte/df_mes -> la estructura que esperan los consumidores.
@@ -596,13 +656,12 @@ def a_estructura_growth(df_cohorte: pd.DataFrame, df_mes: pd.DataFrame,
         df_mes.copy(), ruta_hist, HOJA_HISTORICO_MES, COL_FECHA, COL_FECHA,
         COLS_SOLO_HISTORICO)
 
-    # Orden: llaves, ACTIVO LEADS (solo cohorte), y el resto como venía.
-    def _ordenar(df, llaves):
-        resto = [c for c in df.columns if c not in llaves]
-        return df[llaves + resto]
-
-    coh = _ordenar(coh, [COL_HISTORICO_FECHA_COHORTE, COL_PROGRAMA, COL_ACTIVO_LEADS])
-    mes = _ordenar(mes, [COL_FECHA, COL_PROGRAMA])
+    # Orden de columnas: se COPIA del Historico de ENTRADA (landing), no se
+    # escribe a mano. Ver _alinear_con_landing().
+    coh = _alinear_con_landing(coh, ruta_hist, HOJA_HISTORICO_COHORTE,
+                               [COL_HISTORICO_FECHA_COHORTE, COL_PROGRAMA, COL_ACTIVO_LEADS])
+    mes = _alinear_con_landing(mes, ruta_hist, HOJA_HISTORICO_MES,
+                               [COL_FECHA, COL_PROGRAMA])
     return coh, mes
 
 

@@ -1615,9 +1615,23 @@ def actualizar_mes(inversion_mes):
 
     t = grid.join(reales, on=["Fecha", "k_prog", "Tipo"], how="left")
     t = t.join(meta_existente, on=["Fecha", "k_prog", "Tipo"], how="left")
+    # El landing MANDA donde cubre: para cada (Fecha, Tipo) que el Excel trae,
+    # la Meta sale SOLO del Excel -- un programa que Growth quito del landing
+    # pierde su meta, no la hereda del consolidado previo. El coalesce con la
+    # meta vieja queda unicamente para (Fecha, Tipo) que el Excel ya no trae
+    # (meses historicos fuera de la grilla viva). Sin esto, las metas de
+    # programas eliminados sobrevivian para siempre via RUTA_METAS_MES_IN.
+    excel_cubre = (metas_mes.select(["Fecha", "Tipo"]).unique()
+                           .with_columns(pl.lit(True).alias("_excel_cubre")))
     t = (t.join(metas_mes.select(["Fecha", "k_prog", "Tipo", "Meta"]).rename({"Meta": "Meta_excel"}),
                 on=["Fecha", "k_prog", "Tipo"], how="left")
-          .with_columns(pl.coalesce(["Meta_excel", "Meta"]).alias("Meta")).drop("Meta_excel"))
+          .join(excel_cubre, on=["Fecha", "Tipo"], how="left")
+          .with_columns(
+              pl.when(pl.col("_excel_cubre"))
+                .then(pl.col("Meta_excel"))
+                .otherwise(pl.coalesce(["Meta_excel", "Meta"]))
+                .alias("Meta"))
+          .drop(["Meta_excel", "_excel_cubre"]))
 
     canon_excel = (metas_mes.select(["k_prog", "Programa_canon"])
                             .unique(subset=["k_prog"], keep="first")

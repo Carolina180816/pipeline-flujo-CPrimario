@@ -135,7 +135,7 @@ DESCRIPCIONES = {
     "contact_details": "Baja el Excel del año vivo y reusa los años cerrados del parquet de S3. Bronze + Silver.",
     "recibos":         "Busca en SharePoint el recibo más reciente y lo pasa a Bronze. Insumo de matrículas.",
     "pauta":           "Baja los Excel de Facebook, Google y Tiktok + la TRM. Bronze + Silver por canal.",
-    "metas_generales": "Baja sus Excel del Landing de S3. Arma metas_canal y regenera el Histórico Metas.",
+    "metas_generales": "DESHABILITADA (11-nov-2026, no está en ORDEN). Bajaba sus Excel del Landing de S3 para armar metas_canal y regenerar el Histórico Metas; hoy leads y metas leen el Histórico del Landing.",
     "matriculas":      "Baja los 4 Consolidado Matrículas. Bronze + Silver en sus dos granos: cohorte y mes.",
     "leads":           "Baja Clever y Referidos. Los une con Contact Details en el Consolidado Leads.",
     "metas":           "Etapa final: cruza las metas contra el real y publica las 7 salidas del tablero.",

@@ -92,8 +92,17 @@ FUENTES = [
          s3="Gold/Metas/Dana/consolidado_metas_cohorte.parquet", dias_ok=None),
     dict(nombre="Historico Metas (Gold)", tipo="flujo",
          s3="Gold/Metas/Historico Metas.xlsx", dias_ok=None),
-    dict(nombre="metas_canal (CAC)", tipo="flujo",
+    # metas_canal ya NO es insumo del CAC: desde el 11-nov-2026 el CAC lee el
+    # Historico Metas del Landing. Y desde que metas_generales quedo
+    # deshabilitada, este parquet no lo escribe nadie: queda como foto vieja.
+    # Se sigue mirando solo para ver desde cuando esta congelado.
+    dict(nombre="metas_canal (congelado)", tipo="flujo",
          s3="Gold/Metas/metas_canal.parquet", dias_ok=None),
+    # La fuente viva de metas, la que leen leads, metas y el CAC. Va como
+    # 'manual' porque la mantiene Growth a mano: este flujo la consume, no la
+    # produce.
+    dict(nombre="Historico Metas (Landing)", tipo="manual",
+         s3="Landing/Metas/Historico Metas.xlsx", dias_ok=None),
 
     # --- dimensiones ------------------------------------------------------
     dict(nombre="Calendario", tipo="flujo",

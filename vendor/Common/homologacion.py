@@ -110,6 +110,39 @@ CANONICO_CANAL: dict[str, list[str]] = {
 }
 
 
+ORIGEN_POR_CANAL = {
+    "Google": "Google",
+    "Facebook": "Facebook",
+    "Orgánico Página Web": "Organico SEO",
+    "Orgánico RR-SS": "Organico Social",
+    "Inbound Vacio": "Inbound",
+    "Clever": "CleverClick",
+    "Sin Clasificar": "Sin Identificar",
+    "Inbound": "Inbound",
+    "Charlas": "Charlas",
+    "Referidos": "Referidos",
+    "Orgánico MK Directo": "Organico",
+    "Orgánico Uniminuto": "University Site",
+    "Tiktok": "TikTok",
+    "Otros": "Otros",
+    "ATL": "ATL",
+    "Programática": "Programatica",
+    "LinkedIn": "LinkedIn",
+    "Medios Digitales": "Medios Digitales",
+    "Many Leads": "Organico Many Leads",
+    "Field": "Field",
+}
+
+
+def agregar_origen_homologado(df: pl.DataFrame) -> pl.DataFrame:
+    """Aplica los nombres de Leads y deriva Origen_Homologado desde Canal."""
+    canal = pl.col("Canal").replace({"Orgánico Inbound": "Inbound", "Sin Clasificar": "Otros"})
+    return df.with_columns(
+        pl.when(canal.is_in(list(ORIGEN_POR_CANAL))).then(canal)
+        .otherwise(pl.lit("Otros")).alias("Canal")
+    ).with_columns(pl.col("Canal").replace_strict(ORIGEN_POR_CANAL).alias("Origen_Homologado"))
+
+
 # ====================================================================================================
 # CANAL — reglas ID_Origen -> Canal con fecha de vigencia
 # ====================================================================================================

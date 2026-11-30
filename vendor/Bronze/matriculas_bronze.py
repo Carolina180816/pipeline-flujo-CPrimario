@@ -3,7 +3,7 @@
 BRONZE — Matriculas  (Pipeline Orquestado / Bronze / matriculas_bronze.py)
 ====================================================================================================
 DESCRIPTION: SharePoint (login headless con cuenta de servicio) -> Excel -> limpieza ->
-enriquecimiento con Recibos -> upsert a Bronze/Matriculas.parquet en S3.
+enriquecimiento con Recibos -> REEMPLAZO COMPLETO de Bronze/Matriculas.parquet en S3.
 
 Requiere que Recibos Bronze (Bronze/recibos_bronze.py) haya corrido ANTES: este script lee
 s3://umv-bi/Marketing_y_Ventas/UMV/Bronze/Recibos/Recibos.parquet para traer N_Cedula / Email_Recibos
@@ -57,7 +57,7 @@ ESTRUCTURA DE LA TABLA FINAL (s3://umv-bi/Marketing_y_Ventas/UMV/Bronze/Matricul
 
 DEPENDENCIES (pip):
   - playwright   (+ `playwright install chromium` la primera vez)
-  - pandas, numpy, pyarrow, duckdb, boto3
+  - pandas, polars, numpy, pyarrow, boto3
 
 Login, búsqueda del archivo en SharePoint y limpieza de columnas viven en
 matriculas_utils.py, compartidos con matriculas_mes_bronze.py (mismo sitio/
@@ -74,7 +74,20 @@ from pathlib import Path
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-import duckdb
+import polars as pl
+
+# Windows: la consola suele venir en cp1252 y un print con un caracter fuera
+# de ese juego (el "COMPLETO ✓" del resumen, las tablas de Polars, texto
+# acentuado) lanza UnicodeEncodeError y TUMBA el proceso -- aunque el parquet
+# ya este subido, que es justo lo que paso el 17-nov-2026: el traceback
+# aparecia DESPUES del put_object y hacia ver como fallida una corrida que
+# habia terminado bien. errors="replace" degrada el caracter en vez de
+# reventar; en Linux/Airflow (UTF-8) no cambia nada.
+for _flujo in (sys.stdout, sys.stderr):
+    try:
+        _flujo.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 import asyncio
 
 # Credenciales / región / bucket de AWS: UN solo archivo general para todo el pipeline
@@ -82,7 +95,7 @@ import asyncio
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from Common.aws_config import (  # noqa: E402
     AWS_REGION, GUARDAR_LOCAL, HACER_BACKUP, RUTA_LOCAL_BASE, S3_BUCKET, cliente_s3,
-    configurar_duckdb, exportar_credenciales_a_entorno, s3_key_exists,
+    exportar_credenciales_a_entorno, s3_key_exists,
 )
 
 from matriculas_utils import (descargar_excel_de_sharepoint, RENOMBRAR, norm_clave,
@@ -104,9 +117,11 @@ S3_KEY_MATRICULAS = "Marketing_y_Ventas/UMV/Bronze/Matriculas/Matriculas.parquet
 S3_KEY_RECIBOS    = "Marketing_y_Ventas/UMV/Bronze/Recibos/Recibos.parquet"
 
 S3_BACKUP_PREFIX   = "Marketing_y_Ventas/UMV/Bronze/Matriculas/_backups"
-RELLENAR_NULLS_ETL = True
+# RELLENAR_NULLS_ETL quedo sin uso al pasar a reemplazo completo: ya no se
+# releen filas viejas de S3 a las que haya que rellenarles la fecha. La
+# ETL_Load_Date se conserva por llave en [5/7].
 
-# duckdb (httpfs) y pyarrow leen las credenciales del entorno, no del cliente de boto3.
+# pyarrow lee las credenciales del entorno, no del cliente de boto3.
 exportar_credenciales_a_entorno()
 
 s3 = cliente_s3()
@@ -117,31 +132,42 @@ S3_URI_RECIBOS    = f"s3://{S3_BUCKET}/{S3_KEY_RECIBOS}"
 # ═════════════════════════════════════════════════════════════
 # CÁLCULOS + UPSERT A S3 (sync) — específico de Cohorte
 # ═════════════════════════════════════════════════════════════
-def init_duckdb() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect()
-    configurar_duckdb(con)
-    return con
-
-
 def procesar_y_subir(df: pd.DataFrame):
     print("[2/7] Renombrando columnas...")
     df = df.rename(columns=RENOMBRAR)
     print(f"      {len(df.columns)} columnas tras renombrado")
 
     print("[3/7] Trayendo N_Cedula y Email desde el parquet de Recibos...")
-    con = init_duckdb()
-
+    # Se lee con boto3 + polars, NO con duckdb/httpfs.
+    #
+    # POR QUE SE SACO DUCKDB
+    # ----------------------
+    # read_parquet('s3://...') via httpfs devuelve HTTP 400 de forma
+    # INTERMITENTE contra este bucket (es un access-point:
+    # umv-bi-<cuenta>-us-west-2-an). Medido el 17-nov-2026: en una misma
+    # corrida una lectura del mismo objeto pasaba y la siguiente fallaba, y
+    # el bronze moria aca, en el paso 3, antes de escribir nada. boto3 nunca
+    # falla sobre ese objeto porque resuelve el endpoint regional.
+    #
+    # La agregacion es la MISMA que hacia el SQL
+    # (SELECT Cliente, MAX(NIF), MAX(Correo) ... WHERE Cliente IS NOT NULL
+    # GROUP BY Cliente): verificado 1:1 contra duckdb sobre los 271k recibos
+    # -> 169,986 grupos identicos, 0 diferencias en N_Cedula ni en
+    # Email_Recibos, mismos no-nulos. polars ya es dependencia del proyecto
+    # (requirements.txt) y lo usan los silver, asi que no agrega nada nuevo.
     if not s3_key_exists(S3_KEY_RECIBOS, s3):
-        print("      ⚠️  El parquet de Recibos NO existe en S3. Sin enriquecimiento.")
+        print("      [aviso] El parquet de Recibos NO existe en S3. Sin enriquecimiento.")
         df_recibos = pd.DataFrame(columns=["Cliente", "N_Cedula", "Email_Recibos"])
     else:
         t0 = time.time()
-        df_recibos = con.execute(f"""
-            SELECT Cliente, MAX(NIF) AS N_Cedula, MAX(Correo) AS Email_Recibos
-            FROM read_parquet('{S3_URI_RECIBOS}')
-            WHERE Cliente IS NOT NULL
-            GROUP BY Cliente
-        """).fetch_df()
+        obj = s3.get_object(Bucket=S3_BUCKET, Key=S3_KEY_RECIBOS)
+        tabla = pl.read_parquet(io.BytesIO(obj["Body"].read()),
+                                columns=["Cliente", "NIF", "Correo"])
+        df_recibos = (tabla.filter(pl.col("Cliente").is_not_null())
+                           .group_by("Cliente")
+                           .agg(pl.col("NIF").max().alias("N_Cedula"),
+                                pl.col("Correo").max().alias("Email_Recibos"))
+                           .to_pandas())
         print(f"      {len(df_recibos):,} clientes únicos en Recibos ({time.time()-t0:.1f}s)")
 
     df["Interlocutor"]    = pd.to_numeric(df["Interlocutor"], errors="coerce")
@@ -161,82 +187,74 @@ def procesar_y_subir(df: pd.DataFrame):
     )
     print(f"      Limpieza completada — {len(df):,} filas × {len(df.columns)} columnas")
 
-    print("\n[5/7] Comparando con el parquet de Matrículas en S3...")
+    print("\n[5/7] Reconciliando contra el parquet de Matrículas en S3...")
     parquet_existe = s3_key_exists(S3_KEY_MATRICULAS, s3)
     print(f"      Parquet de Matrículas existe en S3 : {parquet_existe}")
 
+    # ---------------------------------------------------------------------
+    # REEMPLAZO COMPLETO (antes: upsert append-only)
+    # ---------------------------------------------------------------------
+    # El Excel es la fuente de verdad: lo que sale de él tiene que salir del
+    # Bronze, y lo que cambia en él tiene que cambiar acá.
+    #
+    # La versión anterior calculaba el delta por (Interlocutor, Num_Pedido),
+    # DESCARTABA las filas cuya llave ya estaba en S3 ("Ya existen (omitir)")
+    # y hacía concat([df_existente, df_nuevos]). Eso tenía dos efectos que
+    # ningún conteo de filas delataba:
+    #   - no BORRABA: una matrícula que salía del Excel se quedaba para
+    #     siempre en el Bronze (medido el 17-nov-2026: 53 filas huérfanas);
+    #   - no ACTUALIZABA: los campos que cambian con el tiempo quedaban
+    #     congelados con el valor de la primera carga (203 llaves con
+    #     Matr_Academica distinta y 8 con Matr_Financiera en NO cuando el
+    #     Excel ya decía SI). Los importes no se veían afectados porque no
+    #     cambian, así que el defecto pasaba inadvertido.
+    #
+    # El supuesto de origen era que el Consolidado Cohorte es un log que solo
+    # crece. No lo es: quita filas y reescribe valores. El grano Mes ya hacía
+    # reemplazo completo por esta misma razón (ver matriculas_mes_bronze.py).
+    #
+    # Los pasos [3/7] y [4/7] (enriquecimiento con Recibos y limpieza) corren
+    # sobre TODO el Excel antes de llegar acá, así que reemplazar no pierde el
+    # cruce con Recibos: se recalcula completo en cada corrida.
+    etl_timestamp = datetime.now().replace(microsecond=0)
+    filas_existentes = 0
+    etl_previas = {}
+
     if parquet_existe:
         t0 = time.time()
-        df_claves = con.execute(f"""
-            SELECT Interlocutor, Num_Pedido FROM read_parquet('{S3_URI_MATRICULAS}')
-            WHERE Interlocutor IS NOT NULL AND Num_Pedido IS NOT NULL
-        """).fetch_df()
-        df_claves["Interlocutor"] = df_claves["Interlocutor"].apply(norm_clave)
-        df_claves["Num_Pedido"]   = df_claves["Num_Pedido"].apply(norm_clave)
-        claves_existentes = set(zip(df_claves["Interlocutor"], df_claves["Num_Pedido"]))
-        print(f"      Claves en S3 : {len(claves_existentes):,} ({time.time()-t0:.1f}s)")
-    else:
-        claves_existentes = set()
-        print("      Parquet no existe aún — se creará desde cero")
-
-    clave_df = list(zip(df["Interlocutor"], df["Num_Pedido"]))
-    mask_nuevo = [(i is not None and p is not None and (i, p) not in claves_existentes) for i, p in clave_df]
-    df_nuevos     = df[mask_nuevo].copy()
-    df_existentes = df[[not m for m in mask_nuevo]]
-    print(f"      Ya existen (omitir) : {len(df_existentes):,}")
-    print(f"      Nuevos a escribir   : {len(df_nuevos):,}")
-
-    hay_nuevos = len(df_nuevos) > 0
-    nulls_etl = 0
-    if not hay_nuevos and parquet_existe and RELLENAR_NULLS_ETL:
-        nulls_etl = con.execute(f"""
-            SELECT COUNT(*) FROM read_parquet('{S3_URI_MATRICULAS}') WHERE ETL_Load_Date IS NULL
-        """).fetchone()[0]
-        print(f"      ETL_Load_Date NULL en el parquet : {nulls_etl:,}")
-
-    if not hay_nuevos and nulls_etl == 0:
-        print("\n[OK] No hay registros nuevos ni NULLs en ETL_Load_Date. Parquet ya actualizado.")
-        con.close()
-        return
-
-    print("\n[6/7] Actualizando parquet en S3...")
-    t0 = time.time()
-    filas_existentes = 0
-    filas_rellenadas = 0
-    etl_timestamp = datetime.now().replace(microsecond=0)
-
-    if hay_nuevos:
-        df_nuevos["ETL_Load_Date"] = etl_timestamp
-
-    if parquet_existe:
         obj = s3.get_object(Bucket=S3_BUCKET, Key=S3_KEY_MATRICULAS)
-        existente_bytes = obj["Body"].read()
-        df_existente = pq.read_table(io.BytesIO(existente_bytes)).to_pandas()
+        df_existente = pq.read_table(io.BytesIO(obj["Body"].read())).to_pandas()
         filas_existentes = len(df_existente)
 
-        if "ETL_Load_Date" not in df_existente.columns:
-            df_existente["ETL_Load_Date"] = pd.NaT
-
-        if RELLENAR_NULLS_ETL:
-            mask_null = df_existente["ETL_Load_Date"].isna()
-            filas_rellenadas = int(mask_null.sum())
-            if filas_rellenadas > 0:
-                df_existente.loc[mask_null, "ETL_Load_Date"] = etl_timestamp
-
-        if hay_nuevos:
-            columnas_ref = list(df_existente.columns)
-            for c in columnas_ref:
-                if c not in df_nuevos.columns:
-                    df_nuevos[c] = None
-            extras = set(df_nuevos.columns) - set(columnas_ref)
-            if extras:
-                df_nuevos = df_nuevos.drop(columns=list(extras))
-            df_nuevos = df_nuevos[columnas_ref]
-            df_final = pd.concat([df_existente, df_nuevos], ignore_index=True)
-        else:
-            df_final = df_existente
+        # ETL_Load_Date se CONSERVA por llave: es la fecha en que cada
+        # matrícula se vio por primera vez, no la de la última corrida. Sin
+        # esto, regenerar completo la pisaría toda con el timestamp de hoy.
+        if "ETL_Load_Date" in df_existente.columns:
+            prev = df_existente[["Interlocutor", "Num_Pedido", "ETL_Load_Date"]].copy()
+            prev["Interlocutor"] = prev["Interlocutor"].apply(norm_clave)
+            prev["Num_Pedido"]   = prev["Num_Pedido"].apply(norm_clave)
+            prev = prev.dropna(subset=["ETL_Load_Date"])
+            etl_previas = dict(zip(zip(prev["Interlocutor"], prev["Num_Pedido"]),
+                                   prev["ETL_Load_Date"]))
+        del df_existente
+        print(f"      Filas en S3 (se reemplazan) : {filas_existentes:,} ({time.time()-t0:.1f}s)")
+        print(f"      ETL_Load_Date conservadas   : {len(etl_previas):,}")
     else:
-        df_final = df_nuevos.copy()
+        print("      Parquet no existe aún - se creará desde cero")
+
+    print("\n[6/7] Reemplazando parquet en S3...")
+    t0 = time.time()
+
+    df_final = df.copy()
+    claves_final = list(zip(df_final["Interlocutor"], df_final["Num_Pedido"]))
+    df_final["ETL_Load_Date"] = [etl_previas.get(k, etl_timestamp) for k in claves_final]
+
+    set_final = set(claves_final)
+    filas_nuevas = sum(1 for k in claves_final if k not in etl_previas)
+    filas_bajas  = sum(1 for k in etl_previas if k not in set_final)
+    print(f"      Filas del Excel (fuente de verdad) : {len(df_final):,}")
+    print(f"      Llaves nuevas                      : {filas_nuevas:,}")
+    print(f"      Llaves que salieron del Excel      : {filas_bajas:,}")
 
     print(f"      Filas totales finales : {len(df_final):,}")
 
@@ -266,7 +284,6 @@ def procesar_y_subir(df: pd.DataFrame):
         destino = RUTA_LOCAL_BASE / S3_KEY_MATRICULAS.split("Marketing_y_Ventas/UMV/", 1)[-1]
         destino.parent.mkdir(parents=True, exist_ok=True)
         destino.write_bytes(nuevo_bytes)
-        con.close()
         print(f"\n[LOCAL] Guardado en {destino}  ({len(df_final):,} filas)")
         return
 
@@ -283,16 +300,14 @@ def procesar_y_subir(df: pd.DataFrame):
         print(f"\n  ERROR subiendo parquet: {e}")
         if backup_key:
             print(f"  El backup quedó en s3://{S3_BUCKET}/{backup_key}")
-        con.close()
         raise SystemExit(1)
 
-    con.close()
     elapsed = time.time() - t0
     print(f"\n{'='*65}")
     print(f"  Parquet   : s3://{S3_BUCKET}/{S3_KEY_MATRICULAS}")
     print(f"  Filas antes -> ahora : {filas_existentes:,} -> {len(df_final):,}")
-    print(f"  Nuevos añadidos      : {len(df_nuevos) if hay_nuevos else 0:,}")
-    print(f"  ETL_Load_Date rellenado en exist. : {filas_rellenadas:,}")
+    print(f"  Llaves nuevas        : {filas_nuevas:,}")
+    print(f"  Bajas (salieron del Excel) : {filas_bajas:,}")
     print(f"  Tiempo total         : {elapsed:.1f} s")
     print(f"  Estado               : COMPLETO ✓")
     print(f"{'='*65}")

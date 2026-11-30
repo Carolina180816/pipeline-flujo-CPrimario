@@ -2,7 +2,7 @@
 Etapa — MATRICULAS: bronze y silver, los dos granos, hacia Dana/.
 
 Reusa tal cual la logica del pipeline unificado (vendor/Bronze y vendor/Silver)
-y solo le cambia dos cosas:
+y adapta las rutas al flujo de la GUI:
 
   1. Las claves de S3 de SALIDA, que pasan a Dana/. Las rutas RAIZ son las que
      lee el CAC y no se tocan.
@@ -10,6 +10,9 @@ y solo le cambia dos cosas:
      SharePoint; acá ya lo bajo ESTA etapa al workspace, asi que se les inyecta
      ese archivo. Evita un segundo login, 40 MB de mas, y que el bronze de
      cohorte y el de mes vean versiones distintas del mismo Excel.
+  3. Las entradas de Recibos y Contact Details se leen de Dana/. La URI de
+     DuckDB se actualiza junto con la clave, y los dos Silver comparten el
+     consolidado Contact Details configurado para este flujo.
 
 DEPENDE DE RECIBOS Y DE CONTACT DETAILS
 ---------------------------------------
@@ -75,6 +78,9 @@ def _correr_bronze(cfg: dict, ws: Path, grano: str) -> bool:
     # apunta a Dana/). Antes se leia de la ruta raiz, que producia otro proceso.
     if hasattr(mod, "S3_KEY_RECIBOS"):
         mod.S3_KEY_RECIBOS = _key_abs(cfg, cfg["insumos"]["recibos_key"])
+        mod.S3_URI_RECIBOS = "s3://{}/{}".format(
+            cfg["aws"]["bucket"], mod.S3_KEY_RECIBOS)
+        comun.exigir_salidas_en_dana(mod, ["S3_KEY_RECIBOS", "S3_URI_RECIBOS"])
 
     # Verificacion antes de arrancar: toda clave de ESCRITURA bajo Dana/.
     attr_key = "S3_KEY_MATRICULAS" if hasattr(mod, "S3_KEY_MATRICULAS") else "S3_KEY"
@@ -101,6 +107,19 @@ def _correr_silver(cfg: dict, grano: str) -> bool:
         attr_bronze, attr_silver = "KEY_BRONZE_MES", "KEY_SILVER_MES"
 
     mod = comun.importar_vendor("Silver", modulo)
+    # La funcion importada conserva los globals de su modulo comun, no los
+    # del wrapper. Redirigir alli las entradas compartidas de ambos granos.
+    common = sys.modules[mod.ejecutar_silver_matriculas.__module__]
+    common.KEY_RECIBOS = _key_abs(cfg, cfg["insumos"]["recibos_key"])
+    # Contact Details sale de la RAIZ desde el 27-nov-2026: lo produce el
+    # pipeline de Airflow y este flujo solo lo consume. Ver
+    # insumos.contact_details_silver_key en config.yaml.
+    #
+    # Por eso KEY_CONTACT queda FUERA de exigir_salidas_en_dana: esa guarda
+    # existe para que no se pise una ruta raiz al ESCRIBIR, y esta es de
+    # lectura. KEY_RECIBOS si sigue adentro -- ese lo publica este flujo.
+    common.KEY_CONTACT = _key_abs(cfg, cfg["insumos"]["contact_details_silver_key"])
+    comun.exigir_salidas_en_dana(common, ["KEY_RECIBOS"])
     kb, ks = _key_abs(cfg, key_bronze), _key_abs(cfg, key_silver)
     setattr(mod, attr_bronze, kb)
     setattr(mod, attr_silver, ks)

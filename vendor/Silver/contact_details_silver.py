@@ -47,6 +47,7 @@ import io
 import os
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 import datetime as dt
@@ -96,12 +97,25 @@ s3 = cliente_s3()
 
 
 def leer_parquet_s3(key: str) -> pl.DataFrame:
+    """Baja a disco con download_file y lee de ahi.
+
+    Antes era get_object(...)["Body"].read(): una lectura de un solo hilo que
+    en esta red va a ~40 KB/s -- 37 MINUTOS para 90 MB, y el Historico pesa
+    135 MB mas. Por eso la etapa se cortaba a mitad (11-nov-2026) y dejaba el
+    parquet del workspace con el bronze crudo. download_file usa el
+    TransferManager de boto3 (multiparte, concurrente) y tarda segundos.
+    Se baja a un temporal en vez de a memoria para no sostener el archivo
+    entero dos veces (bytes + DataFrame) mientras polars lo parsea.
+    """
     t0 = time.time()
-    obj = s3.get_object(Bucket=S3_BUCKET, Key=key)
-    size_mb = obj["ContentLength"] / 1024 / 1024
+    size_mb = s3.head_object(Bucket=S3_BUCKET, Key=key)["ContentLength"] / 1024 / 1024
     print(f"      descargando s3://{S3_BUCKET}/{key}  ({size_mb:,.1f} MB) ...")
-    buf = io.BytesIO(obj["Body"].read())
-    df = pl.read_parquet(buf)
+    tmp = Path(tempfile.gettempdir()) / f"_cds_{abs(hash(key)):x}.parquet"
+    try:
+        s3.download_file(S3_BUCKET, key, str(tmp))
+        df = pl.read_parquet(tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
     print(f"      leído s3://{S3_BUCKET}/{key}  ({df.height:,} filas, {time.time()-t0:,.1f}s)")
     return df
 
@@ -253,8 +267,8 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
         (idn.str.contains("LIVE_MAESTRIA_EN_EDUCACION") &
          camp.str.contains("INSCRIPCION_ORGANICO_GENERAL"), "Orgánico RR-SS"),
 
-        # --- Referidos (solo desde octubre 2025) ---
-        (idn.str.contains("IMPORTACION_NEWS_LEADS_REFERIDOS") & (f >= F_OCT_2025),
+        # --- Referidos (la fecha de conteo se evalúa aparte) ---
+        (idn.str.contains("IMPORTACION_NEWS_LEADS_REFERIDOS"),
          "Referidos"),
 
         # --- Field / Medios Digitales / Charlas / MK Directo / Many Leads ---
@@ -282,19 +296,14 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
 
         # --- Orgánico Inbound ---
         (idn.is_in(INBOUND_EXACTOS), "Orgánico Inbound"),
-        ((idn == "9998") & (f >= F_JUL_2026), "Orgánico Inbound"),
-        (vacio & camp.str.contains("WHATSAPP_UNIMINUTO_GML2") & (f >= F_ENE_2026),
-         "Orgánico Inbound"),
-        (vacio & camp.str.contains("LEADS_INBOUND_WHATSAPP") & (f >= F_JUL_2026),
-         "Orgánico Inbound"),
-        (vacio, "Orgánico Inbound"),
+        (vacio | (idn == "9998"), "Orgánico Inbound"),
         (idn.str.contains(r"^[A-Z]+\.[A-Z]+"), "Orgánico Inbound"),
         (idn.str.contains(RE_CODIGO_ASESOR) & idn.str.contains(r"[0-9]")
          & idn.str.contains(r"[A-Z]"), "Orgánico Inbound"),
 
         # --- pauta ---
         (idn.str.contains("CLEVER"), "Clever"),
-        (idn.str.contains("LINKED") & f.is_between(F_MAY_2024, F_OCT_2024), "LinkedIn"),
+        (idn.str.contains("LINKED"), "LinkedIn"),
         (idn.str.contains(r"TIK-?_?TOK"), "Tiktok"),
         (idn.str.contains("FACEBOOK") | idn.str.contains(r"COMENTARIOS[_ -]?PAUTA")
          | idn.str.contains(r"^FB[_-]") | idn.str.contains("REZAGADOS"), "Facebook"),
@@ -734,16 +743,35 @@ COL_FECHA_SILVER  = "Fecha de creación"
 # (CANAL_SEGUIMIENTO escribe "Organico Inbound" sin tilde a propósito).
 
 
-def homologar_canal_salida(df: pl.DataFrame, etiqueta: str) -> pl.DataFrame:
-    print(f"[=] Homologando Canal ({etiqueta}) ...")
-    df, cambios = hom.homologar_canal_completo(
-        df,
-        columnas=[COL_CANAL_SILVER],
-        pares_origen=[(COL_ORIGEN_SILVER, COL_CANAL_SILVER)],
-        fecha_col=COL_FECHA_SILVER,
-        etiqueta=etiqueta,
-    )
-    print(f"      total filas con Canal corregido: {cambios:,}")
+def homologar_canal_salida(df: pl.DataFrame, etiqueta: str, dim: pl.DataFrame) -> pl.DataFrame:
+    """NO toca el Canal: lo entrega tal como viene. Decision del 24-nov-2026.
+
+    Esta funcion hacia dos cosas que movian historia ya cerrada:
+
+      1. reclasificaba "Sin Clasificar" / "Verificar" / "Inbound Vacio" a
+         canales reales (Organico Inbound, Organico Pagina Web, Otros...);
+      2. emitia Canal_en_vigencia, por la que "Consolidado Leads.py" filtra.
+
+    El problema es (1). "Consolidado Leads.py" descarta, en su linea 199:
+
+        EXCLUIR_CANALES = ["Sin Clasificar", "prueba", "Inbound Vacio",
+                           "Open Day", "REMARKETING", "Verificar"]
+
+    Resolver esas etiquetas a un canal real hacia que leads que SIEMPRE se
+    habian excluido empezaran a contar, y cohortes cerradas cambiaran de
+    valor: ENE_24 +3, OCT_24 +63, CH 1_26 +144, NOV_25 +1.694. Se verifico
+    registro a registro -- no eran leads nuevos, eran los mismos de siempre
+    con el Canal reescrito.
+
+    Asi que el silver entrega el Canal crudo. La limpieza de presentacion la
+    hace "Consolidado Leads.py" al final, DESPUES de excluir: por eso en el
+    consolidado no aparece ningun "Verificar" ni "Sin Clasificar", pero los
+    conteos siguen siendo los de siempre.
+
+    La version que reclasificaba quedo en los .bak_* de esta carpeta.
+    """
+    print(f"      Canal sin reclasificar ({etiqueta}): {df.height:,} filas tal cual; "
+          f"la homologacion corre al final de Consolidado Leads")
     return df
 
 
@@ -769,7 +797,7 @@ def main() -> int:
 
     print(f"\n{'='*70}\n[>] Calculando Seguimiento (2024-2026)\n{'='*70}")
     seguimiento = procesar_seguimiento(seguimiento_bronze)
-    seguimiento = homologar_canal_salida(seguimiento, "Seguimiento 2024-2026")
+    seguimiento = homologar_canal_salida(seguimiento, "Seguimiento 2024-2026", dim)
     escribir_local(seguimiento, SALIDA_SEGUIMIENTO_LOCAL)
     resumen_esquema(seguimiento)
     resumen_validacion(seguimiento)
@@ -777,7 +805,7 @@ def main() -> int:
 
     print(f"\n{'='*70}\n[>] Calculando Histórico (2022-2026)\n{'='*70}")
     historico = procesar_historico(historico_bronze, dim, calendario, conversion)
-    historico = homologar_canal_salida(historico, "Histórico 2022-2026")
+    historico = homologar_canal_salida(historico, "Histórico 2022-2026", dim)
     escribir_local(historico, SALIDA_HISTORICO_LOCAL)
     resumen_esquema(historico)
     resumen_validacion(historico)

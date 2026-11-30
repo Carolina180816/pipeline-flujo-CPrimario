@@ -31,3 +31,8 @@ __pycache__/
 *.xlsm
 *.xls
 *.csv
+.env
+_bak_*/
+_workspace/
+*.bak*
+__pycache__/

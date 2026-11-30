@@ -10,9 +10,17 @@ relativas que dependen del cwd.
 Insumos:
     ./Clever.xlsx, ./Referidos.xlsx            <- los baja ESTA etapa (SharePoint)
     ../Bases Parquet/Calendario.parquet        <- los baja ESTA etapa (S3 Dim)
-    ../metas/Historico Metas.xlsx              <- los baja ESTA etapa, de Dana/:
-                                                  lo regenera 'metas_generales'
-    ../Contact_Details_Consolidado.parquet     <- etapa 'contact_details' (silver)
+    ../metas/Historico Metas.xlsx              <- los baja ESTA etapa, del
+                                                  LANDING: es el archivo que
+                                                  mantiene Growth, no la salida
+                                                  de 'metas_generales' (esa
+                                                  etapa quedo deshabilitada el
+                                                  11-nov-2026, ver main.ETAPAS)
+    ../Contact_Details_Consolidado.parquet     <- lo baja ESTA etapa, de la ruta
+                                                  RAIZ de S3 (27-nov-2026). Lo
+                                                  produce el pipeline de Airflow;
+                                                  la etapa 'contact_details' de
+                                                  este flujo quedo deshabilitada
 
 Salida: medallion/Consolidado_Leads.parquet, que es exactamente lo que pide
 metas.py (--leads) y lo que lee C Primario.
@@ -78,7 +86,7 @@ def correr(cfg: dict, ws: Path) -> bool:
     # --- correr -----------------------------------------------------------
     print("\n      cwd    : {}".format(base))
     print("      script : {}".format(SCRIPT_REL))
-    env = comun.entorno_subproceso()
+    env = comun.entorno_subproceso(con_vendor_en_path=True)
     r = subprocess.run([sys.executable, SCRIPT_REL], cwd=str(base), env=env)
     if r.returncode != 0:
         print("      [ERROR] Consolidado Leads.py salio con codigo {}".format(

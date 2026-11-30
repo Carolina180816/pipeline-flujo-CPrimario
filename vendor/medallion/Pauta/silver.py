@@ -178,11 +178,36 @@ FALLBACK_PROGRAMA = {
 }
 
 
-def cargar_mapa_programa(wb) -> dict:
+# Campañas que todavía NO están en la hoja Config del Excel de su canal.
+#
+# El mapeo Campaña -> Programa se mantiene en Config!I:J, en SharePoint. Hasta
+# que alguien agregue ahí una campaña nueva, sus filas caen al
+# FALLBACK_PROGRAMA del canal y la inversión no queda atribuida.
+#
+# Esto NO reemplaza al Excel, lo complementa: el Excel SIEMPRE gana. Cuando la
+# campaña se agregue allá, la línea de acá queda inerte, el log lo avisa y se
+# puede borrar.
+#
+# Agregadas el 27-nov-2026 a pedido del equipo. Ninguna de las dos aparecía aún
+# en los datos de Facebook, así que es preventivo: quedan bien atribuidas desde
+# su primera fila.
+EXTRA_MAPA_PROGRAMA: dict[str, dict[str, str]] = {
+    "Facebook": {
+        "Leads_FB__Esp_Economia_Social_alta_intencion": "Campañas Generales",
+        "Leads_Facebook_general_alta_intencion": "Campañas Generales",
+    },
+}
+
+
+def cargar_mapa_programa(wb, canal: str | None = None) -> dict:
     """Config!I:J de un Excel de canal ya abierto -> {campaña: Programa}.
     Primera fila con ambas columnas no nulas gana en caso de campaña
     repetida (mismo criterio que VLOOKUP con rango sin ordenar: se queda con
-    la primera coincidencia de arriba hacia abajo)."""
+    la primera coincidencia de arriba hacia abajo).
+
+    Con `canal`, se suman las campañas de EXTRA_MAPA_PROGRAMA que el Excel
+    todavía no tenga. El Excel manda: no se pisa nada que venga de Config.
+    """
     ws = wb["Config"]
     mapa = {}
     for fila in ws.iter_rows(min_row=2, min_col=COL_CONFIG_PROGRAMA_DESDE,
@@ -192,6 +217,15 @@ def cargar_mapa_programa(wb) -> dict:
             continue
         clave = str(campana).strip()
         mapa.setdefault(clave, programa)
+
+    for campana, programa in (EXTRA_MAPA_PROGRAMA.get(canal or "") or {}).items():
+        if campana in mapa:
+            print(f"      [ok] '{campana}' ya esta en Config!I:J -> "
+                  f"{mapa[campana]!r}; se puede borrar de EXTRA_MAPA_PROGRAMA")
+        else:
+            mapa[campana] = programa
+            print(f"      [extra] '{campana}' -> {programa!r} "
+                  f"(todavia no esta en Config!I:J)")
     return mapa
 
 
@@ -350,7 +384,7 @@ def leer_silver(canal, trm):
     else:
         wb = openpyxl.load_workbook(str(ruta_excel), data_only=True, read_only=True)
         cac = cargar_cac(wb, str(ruta_excel), hoja)
-        mapa_programa = cargar_mapa_programa(wb)
+        mapa_programa = cargar_mapa_programa(wb, canal)
         wb.close()
 
     # Fecha, Mes, Año, Dia

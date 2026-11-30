@@ -27,7 +27,7 @@ import re
 import sys
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -433,10 +433,17 @@ def _bajar_streaming(url: str, galletas: dict, destino: Path, nombre: str,
     return bajado
 
 
-async def _fechas_async(cfg: dict, pedidos: list[tuple[str, str]]) -> dict:
+async def _fechas_async(cfg: dict, pedidos: list[tuple[str, str]],
+                        completo: bool = False) -> dict:
     """Solo las fechas de modificacion, sin bajar bytes: para el resumen basta
     listar la carpeta. Un ContactDetails pesa 260 MB, asi que preguntar la
-    fecha y descargar el archivo no pueden ser la misma operacion."""
+    fecha y descargar el archivo no pueden ser la misma operacion.
+
+    completo=False -> 'YYYY-MM-DD' (lo que muestra el resumen).
+    completo=True  -> el TimeLastModified entero, con hora. Lo necesita
+        ya_esta()/descargar_insumos para decidir si lo que esta en el workspace
+        sigue sirviendo: con solo la fecha, un archivo que Growth actualiza a
+        mediodia se veria igual que la copia que bajamos a las 9 am."""
     from playwright.async_api import async_playwright
 
     sp = cfg["sharepoint"]
@@ -462,17 +469,20 @@ async def _fechas_async(cfg: dict, pedidos: list[tuple[str, str]]) -> dict:
                 objetivo = _norm(nombre)
                 m = next((a for a in cache[carpeta] if _norm(a["Name"]) == objetivo), None)
                 if m:
-                    fechas[(logica, nombre)] = m.get("TimeLastModified", "")[:10]
+                    crudo = m.get("TimeLastModified", "") or ""
+                    fechas[(logica, nombre)] = crudo if completo else crudo[:10]
         finally:
             await browser.close()
     return fechas
 
 
-def fechas_en_sharepoint(cfg: dict, pedidos: list[tuple[str, str]]) -> dict:
-    """{(carpeta_logica, archivo): 'YYYY-MM-DD'} de los origenes en SharePoint."""
+def fechas_en_sharepoint(cfg: dict, pedidos: list[tuple[str, str]],
+                         completo: bool = False) -> dict:
+    """{(carpeta_logica, archivo): 'YYYY-MM-DD'} de los origenes en SharePoint.
+    Con completo=True la fecha trae la hora (ver _fechas_async)."""
     if not pedidos:
         return {}
-    return asyncio.run(_fechas_async(cfg, pedidos))
+    return asyncio.run(_fechas_async(cfg, pedidos, completo))
 
 
 def descargar_de_sharepoint(cfg: dict, pedidos: list[tuple[str, str, Path]]) -> None:
@@ -729,11 +739,74 @@ def preparar_workspace(ruta: Path | str) -> Path:
 
 def ya_esta(destino: Path, reusar: bool) -> bool:
     """True si el archivo ya esta y se puede reusar. Lo que evita volver a
-    bajar los ~756 MB de Contact Details en cada iteracion."""
+    bajar los ~756 MB de Contact Details en cada iteracion.
+
+    OJO: esto NO mira frescura, solo existencia. Para los insumos de SharePoint
+    usa reusar_local(), que compara contra la fecha del origen. Esta version
+    queda para los insumos de S3 y las conversiones a parquet."""
     if reusar and destino.exists() and destino.stat().st_size > 0:
         print("      [reuso] {:<46} {:>8.1f} MB".format(
             destino.name[:46], destino.stat().st_size / 1048576))
         return True
+    return False
+
+
+def _a_utc(texto: str):
+    """'2026-11-08T13:03:59Z' -> datetime con tz. None si no se puede leer."""
+    from datetime import timezone
+    if not texto:
+        return None
+    t = str(texto).strip().replace("Z", "+00:00")
+    try:
+        d = datetime.fromisoformat(t)
+    except ValueError:
+        try:
+            d = datetime.fromisoformat(t[:19])
+        except ValueError:
+            return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def reusar_local(destino: Path, modificado_origen: str | None) -> bool:
+    """True si la copia del workspace sirve: existe y NO es mas vieja que el
+    origen.
+
+    POR QUE NO ALCANZA CON QUE EL ARCHIVO EXISTA
+    --------------------------------------------
+    Es el bug que tenia este flujo: ya_esta() devolvia True con solo ver el
+    archivo en disco, asi que un insumo bajado una vez no se volvia a traer
+    NUNCA. Al 11-nov-2026 el flujo corria con el ContactDetails_2026.xlsx del
+    6-nov y sus leads cortaban el 3-nov, mientras el CAC -- que lo lee de S3 --
+    ya llegaba al 10.
+
+    La comparacion es mtime local >= modificado en el origen. El mtime local es
+    el momento en que NOSOTROS escribimos el archivo, y escribir siempre pasa
+    despues de que el origen fue modificado, asi que si el local es mas nuevo,
+    nuestra copia ya incluye esa version.
+
+    Sin fecha de origen (no se pudo consultar, o el archivo no aparecio en la
+    carpeta) se cae al criterio viejo: reusar si existe. Es a proposito --
+    forzar la bajada de 284 MB porque la API no respondio es peor que servir una
+    copia de ayer, y el aviso queda en el log."""
+    if not (destino.exists() and destino.stat().st_size > 0):
+        return False
+
+    from datetime import timezone
+    local = datetime.fromtimestamp(destino.stat().st_mtime, tz=timezone.utc)
+    remoto = _a_utc(modificado_origen) if modificado_origen else None
+
+    if remoto is None:
+        print("      [reuso] {:<46} {:>8.1f} MB  (sin fecha de origen)".format(
+            destino.name[:46], destino.stat().st_size / 1048576))
+        return True
+
+    if local >= remoto:
+        print("      [reuso] {:<46} {:>8.1f} MB  (al dia, origen {:%d-%b %H:%M})"
+              .format(destino.name[:46], destino.stat().st_size / 1048576, remoto))
+        return True
+
+    print("      [vencido] {:<44} local {:%d-%b %H:%M} < origen {:%d-%b %H:%M}"
+          " -> se vuelve a bajar".format(destino.name[:44], local, remoto))
     return False
 
 
@@ -925,22 +998,55 @@ def descargar_insumos(cfg: dict, ws: Path, etapa: str, s3=None,
     # ------------------------------------------------------------ SharePoint
     pedidos, omitidos = [], []
     carpetas = cfg["sharepoint"]["carpetas"]
+    candidatos = []          # (carpeta_logica, carpeta_real, archivo, destino)
     for item in decl.get("sharepoint") or []:
         if anios_cd_excel is not None:
             anio = anio_de_contact_details(item["archivo"])
             if anio is not None and anio not in anios_cd_excel:
                 omitidos.append((item["archivo"], anio))
                 continue
-        destino = ws / item["destino"]
-        if ya_esta(destino, reusar):
-            continue
         carpeta = carpetas.get(item["carpeta"])
         if carpeta is None:
             print("      [ERROR] carpeta desconocida en config: {}".format(
                 item["carpeta"]), file=sys.stderr)
             ok = False
             continue
-        pedidos.append((carpeta, item["archivo"], destino))
+        candidatos.append((item["carpeta"], carpeta, item["archivo"],
+                           ws / item["destino"]))
+
+    # El reuso se decide por FRESCURA, no por existencia. Antes bastaba con que
+    # el archivo estuviera en el workspace y pesara mas de cero, asi que una vez
+    # bajado no se volvia a traer NUNCA: al 11-nov-2026 el flujo venia corriendo
+    # con el ContactDetails_2026.xlsx del 6-nov y por eso sus leads cortaban el
+    # 3-nov mientras el CAC ya llegaba al 10.
+    #
+    # Ahora se consulta el TimeLastModified de SharePoint (una llamada por
+    # CARPETA, sin bajar bytes: ver fechas_en_sharepoint) y se reusa solo si la
+    # copia local es igual o mas nueva. Eso conserva el ahorro -- si nadie toco
+    # el archivo, los 284 MB no se bajan -- pero deja de servir datos viejos.
+    remotas = {}
+    if reusar and candidatos:
+        existentes = [(lg, arch) for lg, _c, arch, dest in candidatos
+                      if dest.exists() and dest.stat().st_size > 0]
+        if existentes:
+            print("      Comprobando fechas en SharePoint ({} archivo(s))..."
+                  .format(len(existentes)))
+            try:
+                exigir_sharepoint(cfg)
+                remotas = fechas_en_sharepoint(cfg, sorted(set(existentes)),
+                                               completo=True)
+            except Exception as e:
+                # Si no se pudo preguntar, se reusa como antes y se avisa: es
+                # peor forzar la bajada de 284 MB por un hipo de red que servir
+                # una copia de ayer, pero quien lee el log tiene que saberlo.
+                print("      [aviso] no pude comprobar las fechas en SharePoint "
+                      "({}); se reusa lo que haya en el workspace. Para forzar: "
+                      "--re-descargar".format(e), file=sys.stderr)
+
+    for logica, carpeta, archivo, destino in candidatos:
+        if reusar and reusar_local(destino, remotas.get((logica, archivo))):
+            continue
+        pedidos.append((carpeta, archivo, destino))
 
     for nombre, anio in omitidos:
         print("      [omitido] {:<28} anio {} se reusa del parquet de S3".format(
@@ -978,7 +1084,20 @@ def descargar_insumos(cfg: dict, ws: Path, etapa: str, s3=None,
                       file=sys.stderr)
                 ok = False
                 continue
-            if ya_esta(destino, reusar):
+            # El parquet se regenera si el Excel es MAS NUEVO que el. Antes
+            # bastaba con que el parquet existiera, y eso dejaba el peor de los
+            # casos posibles: el Excel se bajaba fresco de SharePoint y la
+            # conversion se saltaba, asi que los scripts leian un parquet viejo
+            # mientras al lado estaba el Excel al dia.
+            #
+            # Paso el 11-nov-2026 con 'Consolidado Matrículas Mes': el Excel se
+            # re-bajo a las 21:29 con 82.676 filas (noviembre: 136 matriculas) y
+            # el parquet seguia siendo el del 6-nov con 82.506. metas.py leyo el
+            # parquet y el real de matriculas de noviembre salio en CERO, con el
+            # dato ahi al lado.
+            if reusar and reusar_local(
+                    destino, datetime.fromtimestamp(
+                        origen.stat().st_mtime, tz=timezone.utc).isoformat()):
                 continue
             try:
                 excel_a_parquet(origen, destino, hojas.get(nombre, 0))

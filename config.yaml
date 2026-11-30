@@ -173,10 +173,23 @@ insumos:
           archivo: "Referidos.xlsx"
           destino: "medallion/Referidos.xlsx"
       s3:
+        # Contact Details, de la RAIZ. Antes lo dejaba en el workspace la etapa
+        # 'contact_details' de este flujo; desde el 27-nov-2026 esa etapa ya no
+        # corre y el insumo se baja de la linea de Airflow. Ver
+        # insumos.contact_details_silver_key.
+        # El destino es la raiz del workspace porque Consolidado Leads.py lo
+        # pide como "../Contact_Details_Consolidado.parquet" desde medallion/.
+        - key: "Silver/Contact Details/Contact_Details_Consolidado.parquet"
+          destino: "Contact_Details_Consolidado.parquet"
         # Consolidado Leads.py lo pide como "../metas/Historico Metas.xlsx".
         # Se toma el de Dana/: lo REGENERA la etapa metas_generales de este
         # flujo, asi que leads consume la misma linea que el flujo publica.
-        - key: "Gold/Metas/Dana/Historico Metas.xlsx"
+        # Se lee del LANDING (el archivo de Growth), no de la salida que
+        # regeneraba metas_generales: esa etapa quedo deshabilitada (ver
+        # ETAPAS en main.py). El landing trae el grano Cohorte completo
+        # -- 1.326 filas, hasta ENE_27, ACTIVO LEADS al 100% -- que es de
+        # donde Consolidado Leads.py saca Programa_Activo.
+        - key: "Landing/Metas/Historico Metas.xlsx"
           destino: "metas/Historico Metas.xlsx"
         - key: "Dim/Calendario/Calendario.parquet"
           destino: "Bases Parquet/Calendario.parquet"
@@ -214,7 +227,12 @@ insumos:
           archivo: "Clever.xlsx"
           destino: "medallion/Clever.xlsx"
       s3:
-        - key: "Gold/Metas/Dana/Historico Metas.xlsx"
+        # Se lee del LANDING (el archivo de Growth), no de la salida que
+        # regeneraba metas_generales: esa etapa quedo deshabilitada (ver
+        # ETAPAS en main.py). El landing trae el grano Cohorte completo
+        # -- 1.326 filas, hasta ENE_27, ACTIVO LEADS al 100% -- que es de
+        # donde Consolidado Leads.py saca Programa_Activo.
+        - key: "Landing/Metas/Historico Metas.xlsx"
           destino: "medallion/Historico Metas.xlsx"
         - key: "Dim/Fechas/Fechas_Cohortes.xlsx"
           destino: "medallion/Copia de Fechas de inicio  y fin cohortes .xlsx"
@@ -235,6 +253,22 @@ insumos:
   # N_Cedula / Email_Recibos. Ahora apunta a Dana/: lo produce la etapa
   # "recibos" de este flujo, de la que matriculas depende.
   recibos_key: "Bronze/Recibos/Dana/Recibos.parquet"
+
+  # Contact Details: se consume el de la RAIZ, no el de Dana/ (27-nov-2026).
+  #
+  # Decision del equipo: de aca en adelante Contact Details sale del pipeline de
+  # Airflow y este flujo solo lo CONSUME. Leads y matriculas se siguen
+  # publicando bajo Dana/, pero alimentados con este parquet.
+  #
+  # Se verifico antes de cambiarlo: con el mismo Clever, el Consolidado Leads
+  # sale IDENTICO usando el silver de la raiz o el de Dana en las 16 cohortes
+  # cerradas (ENE_24 a CH 4_26). Solo se mueven las abiertas, porque el bronze
+  # de la raiz es mas reciente. Y el silver de la raiz conserva las seis
+  # etiquetas que EXCLUIR_CANALES descarta, asi que el filtro sigue operando.
+  #
+  # OJO: esta clave NO va bajo Dana/ a proposito. Es de LECTURA; las de
+  # escritura siguen protegidas por comun.exigir_salidas_en_dana().
+  contact_details_silver_key: "Silver/Contact Details/Contact_Details_Consolidado.parquet"
 
 # =============================================================================
 # SALIDAS — todo bajo Dana/, para no mezclarse con las otras fuentes del
@@ -349,8 +383,26 @@ opciones:
   # ContactDetails_2027.xlsx a insumos.sharepoint y a hojas_contact_details.
   contact_details_anio_vivo: 2026
   # Reusar lo ya descargado en el workspace en vez de volver a bajarlo.
-  # Clave para iterar sin re-bajar los 756 MB de Contact Details.
-  reusar_descargas: true
+  #
+  # APAGADO A PROPOSITO (11-nov-2026): cada corrida vuelve a bajar TODO de
+  # SharePoint y a reconvertir los parquet, sin preguntar fechas.
+  #
+  # Por que: el reuso ya nos costo dos veces datos viejos servidos como buenos.
+  # Primero reusaba por EXISTENCIA, asi que un insumo bajado una vez no se
+  # volvia a traer nunca -- el flujo corrio cinco dias con el
+  # ContactDetails_2026.xlsx del 6-nov y sus leads cortaban el 3-nov. Y despues,
+  # ya con la comparacion de fechas puesta en las descargas, la CONVERSION a
+  # parquet seguia reusando por existencia: el Excel llegaba fresco, el parquet
+  # quedaba viejo, y metas.py reportaba el real de matriculas de noviembre en
+  # CERO teniendo las 136 matriculas ahi al lado.
+  #
+  # El costo es tiempo de descarga (~400 MB por corrida, unos 10 minutos). Se
+  # paga. Un dato viejo que parece actual es mas caro.
+  #
+  # reusar_local() y la consulta de TimeLastModified siguen en comun.py: si
+  # alguna vez hay que volver a iterar rapido, poner esto en true da el reuso
+  # pero ya sin servir archivos vencidos.
+  reusar_descargas: false
   # Hojas de los Excel de Contact Details (las espera contact_details_bronze)
   hojas_contact_details:
     "ContactDetails_2024.xlsx": "Leads ContactDetails 2024"

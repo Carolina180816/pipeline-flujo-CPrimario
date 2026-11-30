@@ -116,8 +116,30 @@ ETAPAS: dict[str, tuple[str, str]] = {
     "metas":           ("Metas (7 salidas, etapa final)",    "etapa_metas"),
 }
 
-ORDEN = ["contact_details", "recibos", "pauta", "metas_generales",
-         "matriculas", "leads", "metas"]
+# metas_generales NO esta en ORDEN: quedo DESHABILITADA (11-nov-2026).
+# El "Historico Metas.xlsx" que regeneraba se lee ahora del LANDING, que es
+# el archivo que mantiene Growth y que ya trae el grano Cohorte completo
+# (1.326 filas, hasta ENE_27, ACTIVO LEADS al 100%). Tener las dos cosas
+# significaba que esta etapa sobreescribia Gold/Metas/Dana/ con su propia
+# version y las etapas de abajo leian esa, no la de Growth.
+# Sigue en ETAPAS: se puede correr a mano con --solo metas_generales.
+# OJO: mientras este deshabilitada, Gold/Metas/Dana/metas_canal.parquet y
+# metas_canal_cohorte.parquet NO se actualizan (nadie mas los escribe).
+#
+# contact_details TAMPOCO esta en ORDEN: quedo DESHABILITADA (27-nov-2026).
+# Decision del equipo: Contact Details lo produce el pipeline de Airflow y este
+# flujo solo lo CONSUME, desde la ruta RAIZ. Leads y matriculas lo bajan de ahi
+# (insumos.contact_details_silver_key en config.yaml) y se siguen publicando
+# bajo Dana/, igual que antes.
+#
+# Se verifico antes de apagarla: con el mismo Clever, el Consolidado Leads sale
+# IDENTICO con el silver de la raiz o con el de Dana en las 16 cohortes
+# cerradas. Solo cambian las abiertas, porque el bronze de la raiz es mas
+# reciente.
+#
+# Sigue en ETAPAS: se puede correr a mano con --solo contact_details, pero eso
+# publica en Bronze/Silver de Dana/ y ya nadie lee esas rutas.
+ORDEN = ["recibos", "pauta", "matriculas", "leads", "metas"]
 
 # De que depende cada etapa. Es la verdad para el orden Y para el paralelismo:
 # dos etapas sin dependencia entre si pueden correr juntas.
@@ -150,10 +172,11 @@ DEPENDENCIAS: dict[str, list[str]] = {
     "recibos":         [],
     "pauta":           [],
     "metas_generales": [],
-    "matriculas":      ["recibos", "contact_details"],
-    "leads":           ["contact_details", "metas_generales"],
-    "metas":           ["contact_details", "recibos", "pauta", "metas_generales",
-                        "matriculas", "leads"],
+    # Ya NO dependen de la etapa 'contact_details': ese insumo se baja de la
+    # ruta RAIZ, que mantiene Airflow. Ver el comentario sobre ORDEN.
+    "matriculas":      ["recibos"],
+    "leads":           [],
+    "metas":           ["recibos", "pauta", "matriculas", "leads"],
 }
 
 # Un plan arrastra los prerrequisitos, siempre en el orden de ORDEN.
@@ -164,8 +187,8 @@ PLANES: dict[str, list[str]] = {
     "recibos":         ["recibos"],
     "pauta":           ["pauta"],
     "metas_generales": ["metas_generales"],
-    "matriculas":      ["recibos", "contact_details", "matriculas"],
-    "leads":           ["contact_details", "metas_generales", "leads"],
+    "matriculas":      ["recibos", "matriculas"],
+    "leads":           ["leads"],
     "metas":           ORDEN,
 }
 

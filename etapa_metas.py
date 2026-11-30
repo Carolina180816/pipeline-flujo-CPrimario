@@ -13,7 +13,9 @@ Es la ultima etapa porque depende de casi todo lo anterior:
     ../Bases Parquet/Matriculas_Validadas.parquet      <- etapa 'matriculas'
     ../Bases Parquet/Matriculas_Mes_Validadas.parquet  <- etapa 'matriculas'
     ../Contact_Details_Consolidado.parquet        <- etapa 'contact_details'
-    ./Historico Metas.xlsx                        <- etapa 'metas_generales'
+    ./Historico Metas.xlsx                        <- S3 Landing/Metas (el de
+                                                     Growth), NO la salida de
+                                                     'metas_generales'
     ./Calendario.parquet, ./Estandarizacion_TRM.xlsx, ./Clever.xlsx,
     ./CPL_Clever.xlsx, ./Copia de Fechas...xlsx   <- los baja ESTA etapa
     ./Consolidado Matrículas {Mes,Cohorte Región,Mes Región}.parquet
