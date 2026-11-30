@@ -226,6 +226,7 @@ CAMP_GENERAL_LEADS = {
         ("Leads_Google_Search_General", None),
         ("GG_GENERAL-MAESTRIAS", None),   # primer lead: mar-2025
         ("Posgrado_Google", None),        # primer lead: sep-2026
+        ("leads_meta_google_general", pl.date(2026, 11, 30)),  # alta 30-nov-2026 (performance, correo L. Garzón): cuenta desde hoy
     ],
     "Tiktok": [("general_tik-tok", None)],
 }

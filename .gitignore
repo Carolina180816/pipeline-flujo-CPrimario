@@ -31,8 +31,37 @@ __pycache__/
 *.xlsm
 *.xls
 *.csv
-.env
-_bak_*/
-_workspace/
+
+# ---------------------------------------------------------------------------
+# SOLO CODIGO: nada de archivos de datos, binarios, documentos ni backups.
+# ---------------------------------------------------------------------------
+# Config y worktrees locales de Claude Code.
+.claude/
+
+# Backups con timestamp (copias a mano: NO son el codigo mantenido).
+# Cubre tanto 'foo.py.bak2_...' como 'foo.bak_...py'.
 *.bak*
-__pycache__/
+
+# Documentos y binarios adicionales.
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.7z
+*.rar
+*.pbix
+*.doc
+*.docx
+*.pdf
+*.ppt
+*.pptx
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.ipynb
+*.log
+*.db
+*.sqlite

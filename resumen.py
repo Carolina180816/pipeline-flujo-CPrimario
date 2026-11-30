@@ -81,9 +81,14 @@ FUENTES = [
     # --- leads ------------------------------------------------------------
     dict(nombre="Leads (Consolidado)", tipo="flujo",
          s3="Silver/Leads/Dana/Consolidado_Leads.parquet", dias_ok=4),
-    dict(nombre="Contact Details (silver)", tipo="flujo",
-         s3="Silver/Contact Details/Dana/Contact_Details_Consolidado.parquet",
-         sp=("leads", "ContactDetails_2026.xlsx"), dias_ok=4),
+    # Se vigila la ruta RAIZ, no la de Dana/: desde el 27-nov-2026 Contact
+    # Details lo produce el pipeline de Airflow y este flujo solo lo CONSUME
+    # (leads, matriculas y metas lo bajan de ahi). La copia bajo Dana/ sigue
+    # existiendo pero ya nadie la lee, asi que mostrar su fecha daria una
+    # frescura que no corresponde a lo que alimenta al tablero.
+    dict(nombre="Contact Details (silver, raiz)", tipo="externo",
+         s3="Silver/Contact Details/Contact_Details_Consolidado.parquet",
+         dias_ok=4),
 
     # --- metas ------------------------------------------------------------
     dict(nombre="Metas (mes)", tipo="flujo",
@@ -111,12 +116,16 @@ FUENTES = [
          s3="Dim/Programas/Dim_Programas.parquet", dias_ok=None),
 
     # --- pauta (insumo de inversion) --------------------------------------
+    # Van bajo Dana/: la ruta RAIZ no existe (404) y nunca existio. Las escribe
+    # la etapa 'pauta' de este flujo, y son las mismas que lee el CAC
+    # (CAC.py, FUENTES_PAUTA). Apuntar a la raiz daba "SIN PUBLICAR" siempre,
+    # tres falsas alarmas fijas que tapaban las de verdad.
     dict(nombre="Pauta Facebook (silver)", tipo="flujo",
-         s3="Silver/Pauta/Facebook_Silver.parquet", dias_ok=4),
+         s3="Silver/Pauta/Dana/Facebook_Silver.parquet", dias_ok=4),
     dict(nombre="Pauta Google (silver)", tipo="flujo",
-         s3="Silver/Pauta/Google_Silver.parquet", dias_ok=4),
+         s3="Silver/Pauta/Dana/Google_Silver.parquet", dias_ok=4),
     dict(nombre="Pauta Tiktok (silver)", tipo="flujo",
-         s3="Silver/Pauta/Tiktok_Silver.parquet", dias_ok=4),
+         s3="Silver/Pauta/Dana/Tiktok_Silver.parquet", dias_ok=4),
 
     # --- fuera del alcance: se actualizan a mano --------------------------
     # Estas NO las produce el pipeline, pero todas estan EN S3, asi que se

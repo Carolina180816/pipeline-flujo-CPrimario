@@ -227,6 +227,14 @@ insumos:
           archivo: "Clever.xlsx"
           destino: "medallion/Clever.xlsx"
       s3:
+        # Contact Details, de la RAIZ. metas.py lo pide como
+        # "../Contact_Details_Consolidado.parquet". Hasta el 27-nov-2026 se lo
+        # dejaba en el workspace la etapa 'contact_details'; apagada esa etapa,
+        # el unico que lo bajaba era 'leads', asi que un "--solo metas" sobre un
+        # workspace limpio fallaba. Declararlo aca lo hace autosuficiente, y la
+        # descarga es idempotente: si leads ya lo dejo, no se vuelve a bajar.
+        - key: "Silver/Contact Details/Contact_Details_Consolidado.parquet"
+          destino: "Contact_Details_Consolidado.parquet"
         # Se lee del LANDING (el archivo de Growth), no de la salida que
         # regeneraba metas_generales: esa etapa quedo deshabilitada (ver
         # ETAPAS en main.py). El landing trae el grano Cohorte completo
