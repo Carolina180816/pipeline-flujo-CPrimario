@@ -274,7 +274,15 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
         # --- Field / Medios Digitales / Charlas / MK Directo / Many Leads ---
         (idn.is_in(FIELD_EXACTOS), "Field"),
         (idn == "RRSS/MEDIOS-DIGITALES", "Medios Digitales"),
-        (idn.str.contains("CHARLA") | (idn == "MASTERCLASS-ASISTENCIA"), "Charlas"),
+        # Charlas = origen con CHARLA (o MASTERCLASS-ASISTENCIA). Se EXCLUYEN las
+        # charlas a estudiantes actuales (rematrícula/empleabilidad:
+        # EST_*CHARLA* / ESTUDIANTES_CICLOCHARLAS_*): son retención, no captación,
+        # y caen al default. Alta 1-dic-2026: el Excel fuente las marca
+        # 'Sin Clasificar', no Charlas.
+        (((idn.str.contains("CHARLA")
+           & ~idn.str.starts_with("EST_")
+           & ~idn.str.starts_with("ESTUDIANTES"))
+          | (idn == "MASTERCLASS-ASISTENCIA")), "Charlas"),
         (idn == "GENERAL/MK_DIRECTO", "Orgánico MK Directo"),
         (idn.str.contains("MANYLEADS") | idn.str.contains("MANY_LEADS"), "Many Leads"),
 
@@ -338,7 +346,15 @@ def keys_de_programa(valores: list[str], programas_keys: list[str],
         if not v or len(v) < minimo:
             continue
         vv = v.replace(" ", "")
-        if any(vv == k or vv in k for k in limpios):
+        # Dos direcciones: (1) el origen abreviado contenido en el nombre del
+        # programa (BIG DATA -> ...Big Data); (2) el nombre del programa
+        # contenido en el origen (COMUNICACIONDIGITAL dentro de
+        # ESPCOMUNICACIONDIGITAL; ADMINISTRACIONDEEMPRESAS dentro de ...-PMX),
+        # con guarda len>=8 para no matchear por llaves cortas. Alta 1-dic-2026:
+        # regla documentada "id de origen = Nombre Programa -> Google"; cuadra
+        # 99.3% con el Canal del Excel fuente.
+        if any(vv == k or vv in k or (len(k) >= minimo and k in vv)
+               for k in limpios):
             salida.append(v)
     return salida
 
