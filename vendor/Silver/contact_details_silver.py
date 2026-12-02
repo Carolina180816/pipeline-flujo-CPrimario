@@ -318,7 +318,11 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
         # Growth (L. Garzón, 2-dic-2026). Exacto, para no pisar otros LEADS_META_*.
         (idn == "LEADS_META_FORMULARIO_GENERAL", "Facebook"),
         (idn.str.contains("FACEBOOK") | idn.str.contains(r"COMENTARIOS[_ -]?PAUTA")
-         | idn.str.contains(r"^FB[_-]") | idn.str.contains("REZAGADOS"), "Facebook"),
+         | idn.str.contains(r"^FB[_-]")
+         # REZAGADOS -> Facebook, PERO se excluyen los rezagados de Google
+         # (LEADS_REZAGADOS_GOOGLE_*): son Google, y C37 los robaba antes de la
+         # regla de Google (C38). Alta 2-dic-2026 (575 leads en 2026).
+         | (idn.str.contains("REZAGADOS") & ~idn.str.contains("GOOGLE")), "Facebook"),
         (idn.str.contains(RE_GOOGLE) | (idn == "LANDING-YOUTUBESHORT") | (idn == "PRUEBA"),
          "Google"),
         # Google también entra como "Nombre Programa" a secas -> va de último
