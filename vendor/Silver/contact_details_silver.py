@@ -317,6 +317,10 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
         # (campaña FB_REZAGADOS / categoría Pauta_Facebook). Confirmado por
         # Growth (L. Garzón, 2-dic-2026). Exacto, para no pisar otros LEADS_META_*.
         (idn == "LEADS_META_FORMULARIO_GENERAL", "Facebook"),
+        # Pauta "generales" de Meta (Facebook/Instagram): GENERALES/META y sus
+        # variantes (p. ej. -MUNDIAL), análogo a GENERALES/GOOGLE -> Google.
+        # Confirmado por el usuario (2-dic-2026).
+        (idn.str.starts_with("GENERALES/META"), "Facebook"),
         (idn.str.contains("FACEBOOK") | idn.str.contains(r"COMENTARIOS[_ -]?PAUTA")
          | idn.str.contains(r"^FB[_-]")
          # REZAGADOS -> Facebook, PERO se excluyen los rezagados de Google
