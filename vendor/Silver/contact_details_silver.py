@@ -313,6 +313,10 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
         (idn.str.contains("CLEVER"), "Clever"),
         (idn.str.contains("LINKED"), "LinkedIn"),
         (idn.str.contains(r"TIK-?_?TOK"), "Tiktok"),
+        # Rezagados de FB que llegaron con el nombre de archivo sin ajustar
+        # (campaña FB_REZAGADOS / categoría Pauta_Facebook). Confirmado por
+        # Growth (L. Garzón, 2-dic-2026). Exacto, para no pisar otros LEADS_META_*.
+        (idn == "LEADS_META_FORMULARIO_GENERAL", "Facebook"),
         (idn.str.contains("FACEBOOK") | idn.str.contains(r"COMENTARIOS[_ -]?PAUTA")
          | idn.str.contains(r"^FB[_-]") | idn.str.contains("REZAGADOS"), "Facebook"),
         (idn.str.contains(RE_GOOGLE) | (idn == "LANDING-YOUTUBESHORT") | (idn == "PRUEBA"),
