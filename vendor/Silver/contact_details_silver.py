@@ -255,6 +255,10 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
     """
     idn, camp, f = pl.col("_idn"), pl.col("_camp"), pl.col("_f")
     vacio = idn == ""
+    # _blog lo deja enriquecer() con contactos_blog(). Todo DataFrame que pase
+    # por aca tiene que traerla: cargar_conversion_detail tambien la agrega (en
+    # False) porque arma su propio cv y si no reventaria al evaluar la cascada.
+    blog = pl.col("_blog").fill_null(False)
 
     reglas: list[tuple[pl.Expr, str]] = [
         # --- reglas id+campaña (primero: el id solo llevaría a otro canal) ---
@@ -267,8 +271,8 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
         (idn.str.contains("LIVE_MAESTRIA_EN_EDUCACION") &
          camp.str.contains("INSCRIPCION_ORGANICO_GENERAL"), "Orgánico RR-SS"),
 
-        # --- Referidos (la fecha de conteo se evalúa aparte) ---
-        (idn.str.contains("IMPORTACION_NEWS_LEADS_REFERIDOS"),
+        # --- Referidos (solo desde octubre 2025) ---
+        (idn.str.contains("IMPORTACION_NEWS_LEADS_REFERIDOS") & (f >= F_OCT_2025),
          "Referidos"),
 
         # --- Field / Medios Digitales / Charlas / MK Directo / Many Leads ---
@@ -289,6 +293,23 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
         # --- Orgánico RR-SS (gana sobre la pauta del mismo canal) ---
         (idn.is_in(RRSS_ORGANICO_EXACTOS) | idn.str.starts_with("EBOOK"),
          "Orgánico RR-SS"),
+        # REGLA DEL BLOG (2-dic-2026). PAGINA_WEB_PAGINA_X_PROGRAMA iba derecho
+        # a RR-SS desde jun-2024 y por eso el canal estaba inflado: al 2-dic-2026
+        # eran 798 filas de las cuales solo 15 (1,9%) traian 'blog' en la URL de
+        # conversion. Ahora cuenta como RR-SS solo si lo trae; si no, es Página
+        # Web. Va ANTES de la regla general para ganarle.
+        #
+        # La URL sale de ConversionDetail desde el 1-oct-2026 y de la columna
+        # nativa 'URL Conversiones' para lo anterior. Sin URL y "la URL no dice
+        # blog" terminan los dos en Página Web: es lo querido. Para el tramo que
+        # se recalcula no es un problema de dato -- esas filas son de oct-2026
+        # en adelante y ConversionDetail las cubre en un 95%.
+        ((idn == "PAGINA_WEB_PAGINA_X_PROGRAMA") & (f >= F_JUN_2024) & blog,
+         "Orgánico RR-SS"),
+        ((idn == "PAGINA_WEB_PAGINA_X_PROGRAMA") & (f >= F_JUN_2024),
+         "Orgánico Página Web"),
+        # El resto de RRSS_DESDE_JUN_2024 (FORMULARIO_WEB_BLOG,
+        # LEAD_FORMULARIO_BLOG_UMV) NO se condiciona: son blog por nombre.
         (idn.is_in(RRSS_DESDE_JUN_2024) & (f >= F_JUN_2024), "Orgánico RR-SS"),
         (idn.is_in(RRSS_DESDE_JUN_2024) & (f < F_JUN_2024), "Orgánico Página Web"),
         ((idn == "PROGRAMAS_GENERAL_ORGANICOS_RRSS") & (f < F_SEP_2023), "Orgánico RR-SS"),
@@ -304,14 +325,19 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
 
         # --- Orgánico Inbound ---
         (idn.is_in(INBOUND_EXACTOS), "Orgánico Inbound"),
-        (vacio | (idn == "9998"), "Orgánico Inbound"),
+        ((idn == "9998") & (f >= F_JUL_2026), "Orgánico Inbound"),
+        (vacio & camp.str.contains("WHATSAPP_UNIMINUTO_GML2") & (f >= F_ENE_2026),
+         "Orgánico Inbound"),
+        (vacio & camp.str.contains("LEADS_INBOUND_WHATSAPP") & (f >= F_JUL_2026),
+         "Orgánico Inbound"),
+        (vacio, "Orgánico Inbound"),
         (idn.str.contains(r"^[A-Z]+\.[A-Z]+"), "Orgánico Inbound"),
         (idn.str.contains(RE_CODIGO_ASESOR) & idn.str.contains(r"[0-9]")
          & idn.str.contains(r"[A-Z]"), "Orgánico Inbound"),
 
         # --- pauta ---
         (idn.str.contains("CLEVER"), "Clever"),
-        (idn.str.contains("LINKED"), "LinkedIn"),
+        (idn.str.contains("LINKED") & f.is_between(F_MAY_2024, F_OCT_2024), "LinkedIn"),
         (idn.str.contains(r"TIK-?_?TOK"), "Tiktok"),
         # Rezagados de FB que llegaron con el nombre de archivo sin ajustar
         # (campaña FB_REZAGADOS / categoría Pauta_Facebook). Confirmado por
@@ -329,6 +355,13 @@ def expr_canal(google_keys: list[str]) -> pl.Expr:
          | (idn.str.contains("REZAGADOS") & ~idn.str.contains("GOOGLE")), "Facebook"),
         (idn.str.contains(RE_GOOGLE) | (idn == "LANDING-YOUTUBESHORT") | (idn == "PRUEBA"),
          "Google"),
+        # ESP_PSICOSOCIAL es un id de Google Ads, pero clave_programa no lo
+        # cruza contra el Dim (no hay programa que matchee 'ESPECIALIZACION
+        # PSICOSOCIAL'), asi que caia en Otros. Confirmado con el dato: las
+        # 14.829 filas viejas figuran como Google porque vienen asi de la
+        # fuente -- las 7 que esta cascada si clasifica estaban todas en Otros.
+        # Alta 2-dic-2026.
+        (idn == "ESP_PSICOSOCIAL", "Google"),
         # Google también entra como "Nombre Programa" a secas -> va de último
         (pl.col("_idn_prog").is_in(google_keys), "Google"),
     ]
@@ -427,6 +460,9 @@ def cargar_conversion_detail(dim: pl.DataFrame) -> pl.DataFrame | None:
         (_norm(CONV_COL_CAMPANA) if CONV_COL_CAMPANA in cv.columns
          else pl.lit("")).alias("_camp"),
         clave_programa(CONV_COL_SOURCE).alias("_idn_prog"),
+        # expr_canal lee _blog (regla del blog). Acá no aplica -- esto clasifica
+        # conversiones, no contactos -- pero la columna tiene que existir.
+        pl.lit(False).alias("_blog"),
     ])
     google_keys = keys_de_programa(cv["_idn_prog"].unique().to_list(),
                                   dim["_k_prog"].to_list())
@@ -442,6 +478,93 @@ def cargar_conversion_detail(dim: pl.DataFrame) -> pl.DataFrame | None:
     print(f"      ConversionDetail: {cv.height:,} conversiones con canal en la ventana "
           f"{CONV_DESDE} .. {CONV_HASTA}")
     return cv.unique(subset=["_cid"], keep="first")
+
+
+# ---------------------------------------------------------------------
+# Regla del blog (2-dic-2026)
+# ---------------------------------------------------------------------
+# Decision de negocio: lo que entra por PAGINA_WEB_PAGINA_X_PROGRAMA cuenta
+# como 'Orgánico RR-SS' SOLO si la URL de conversion dice "blog"; si no, es
+# 'Orgánico Página Web'. Hasta hoy la regla mandaba ese id derecho a RR-SS
+# desde jun-2024, y eso inflaba el canal.
+#
+# "blog" se busca en la URL COMPLETA, parametros incluidos (decision usuaria:
+# no importa si aparece como utm_*). Por eso se miran las DOS columnas:
+# conversionUrlBase viene SIN query string, asi que sola se perderia el caso
+# del utm_*.
+#
+# DE DONDE SALE LA URL, que son DOS fuentes segun la fecha (decision usuaria):
+#
+#   desde el 1-oct-2026  ConversionDetail, el archivo nuevo que se bajo de MAS
+#                        (ConversionsDetail_oct1_dic1.parquet). Se cruza por
+#                        contactId contra la columna 'Id'.
+#   antes del 1-oct-2026 la columna 'URL Conversiones' que Contact Details YA
+#                        trae nativa de sus propios Excel. No se va a buscar
+#                        ConversionDetail viejo: para ese tramo la fuente ya
+#                        tiene el dato.
+#
+# OJO con las rutas: la constante S3_KEY_CONVERSION_DETAIL apunta a
+# 'Bronze/ConversionDetail/' (SIN espacio) y esa clave no existe -- por eso el
+# cruce de CANAL por ConversionDetail lleva tiempo saltandose en silencio. NO
+# se toca aca a proposito: ese cruce RECLASIFICA Canal y es otro trabajo. Esto
+# usa su propia clave, con la carpeta real ('Conversion Detail', CON espacio).
+S3_KEY_CONVERSION_BLOG = (
+    "Marketing_y_Ventas/UMV/Bronze/Conversion Detail/ConversionsDetail_oct1_dic1.parquet")
+CONV_COLS_URL = ["conversionUrl", "conversionUrlBase"]
+COL_URL_NATIVA = "URL Conversiones"
+F_OCT_2026 = dt.date(2026, 10, 1)   # desde aca manda ConversionDetail
+
+_CACHE_BLOG: pl.DataFrame | None = None
+
+
+def contactos_blog() -> pl.DataFrame:
+    """contactId -> _blog: True si ALGUNA conversion suya trae 'blog' en la URL.
+
+    Se agrega por CONTACTO, no por conversion: el lead es el contacto, asi que
+    si llego por el blog en cualquiera de sus conversiones, cuenta.
+
+    SOLO cubre del 1-oct-2026 en adelante, que es lo que trae el archivo. Para
+    lo anterior NO se usa esto: manda la columna nativa 'URL Conversiones' de
+    Contact Details (ver el calculo de _blog en enriquecer()).
+
+    Se lee una sola vez por proceso (Seguimiento e Historico comparten cache).
+    Si el archivo no esta, devuelve vacio y entonces ninguna fila de oct-2026
+    en adelante queda marcada: todo PAGINA_WEB_PAGINA_X_PROGRAMA de ese tramo
+    cae a 'Orgánico Página Web'.
+    """
+    global _CACHE_BLOG
+    if _CACHE_BLOG is not None:
+        return _CACHE_BLOG
+
+    partes = []
+    for key in [S3_KEY_CONVERSION_BLOG]:
+        if not s3_key_exists(key):
+            print(f"    ! no existe s3://{S3_BUCKET}/{key}: se omite para la regla del blog")
+            continue
+        cv = leer_parquet_s3(key)
+        urls = [c for c in CONV_COLS_URL if c in cv.columns]
+        if CONV_COL_CONTACTO not in cv.columns or not urls:
+            print(f"    ! {key} no trae {CONV_COL_CONTACTO} o ninguna columna de URL: se omite")
+            continue
+        marca = pl.lit(False)
+        for c in urls:
+            marca = marca | (pl.col(c).cast(pl.Utf8).str.to_lowercase()
+                               .str.contains("blog", literal=True).fill_null(False))
+        partes.append(cv.select(
+            pl.col(CONV_COL_CONTACTO).cast(pl.Utf8).str.strip_chars().alias("_cid_blog"),
+            marca.alias("_b")))
+
+    if not partes:
+        print("    ! sin ConversionDetail: la regla del blog no marca ninguna fila")
+        _CACHE_BLOG = pl.DataFrame(schema={"_cid_blog": pl.Utf8, "_blog": pl.Boolean})
+        return _CACHE_BLOG
+
+    _CACHE_BLOG = (pl.concat(partes, how="vertical")
+                     .group_by("_cid_blog").agg(pl.col("_b").any().alias("_blog")))
+    con = _CACHE_BLOG.filter(pl.col("_blog")).height
+    print(f"      regla del blog: {_CACHE_BLOG.height:,} contactos con conversiones, "
+          f"{con:,} con 'blog' en la URL")
+    return _CACHE_BLOG
 
 
 # ============================== Enriquecimiento (solo filas sin Programa) ==============================
@@ -473,6 +596,29 @@ def enriquecer(df: pl.DataFrame,
         pl.coalesce([pl.col("_Nivel_dim"),
                      pl.lit(NIVEL_NO_MAPEADO, dtype=pl.Utf8)]).alias("Nivel Academico"),
     ])
+
+    # --- Regla del blog: marca _blog ANTES de clasificar ---
+    # DOS fuentes segun la fecha (ver el bloque de constantes mas arriba):
+    #   >= 1-oct-2026  ConversionDetail, cruzado por contactId. contactos_blog()
+    #                  ya viene agregado por contacto, asi que el join no puede
+    #                  multiplicar filas.
+    #   <  1-oct-2026  la columna nativa 'URL Conversiones' de la propia fila.
+    _blog_df = contactos_blog()
+    if _blog_df.height:
+        df = (df.join(_blog_df, left_on="Id", right_on="_cid_blog", how="left")
+                .with_columns(pl.col("_blog").fill_null(False).alias("_blog_cv")))
+    else:
+        df = df.with_columns(pl.lit(False).alias("_blog_cv"))
+
+    if COL_URL_NATIVA in df.columns:
+        _blog_nativo = (pl.col(COL_URL_NATIVA).cast(pl.Utf8).str.to_lowercase()
+                          .str.contains("blog", literal=True).fill_null(False))
+    else:
+        _blog_nativo = pl.lit(False)
+
+    df = df.with_columns(
+        pl.when(pl.col("_f") >= F_OCT_2026).then(pl.col("_blog_cv"))
+          .otherwise(_blog_nativo).alias("_blog"))
 
     # --- Canal por cascada sobre el ID de origen ---
     google_keys = keys_de_programa(df["_idn_prog"].unique().to_list(), programas_keys)
