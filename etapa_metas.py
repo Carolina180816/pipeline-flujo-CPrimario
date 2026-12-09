@@ -130,13 +130,30 @@ def correr(cfg: dict, ws: Path) -> bool:
             print("         {}".format(p), file=sys.stderr)
         return False
 
+    # Vivos (los produce la etapa 'pauta') + congelados (historia fija que
+    # metas.py baja de la raiz Silver/Pauta/). Los congelados se cuentan igual:
+    # si falta LinkedIn_Silver.parquet, metas.py lo salta y los cortes
+    # jul/ago/oct-2024 pierden ~31,3 M de inversion sin que nada mas lo diga.
     canales = cfg["insumos"].get("pauta_canales", [])
-    presentes = [c for c in canales if (base / "Silver" / "{}_Silver.parquet".format(c)).exists()]
+    congelados = cfg["insumos"].get("pauta_canales_congelados", [])
+    def _presentes(lista):
+        return [c for c in lista
+                if (base / "Silver" / "{}_Silver.parquet".format(c)).exists()]
+    presentes = _presentes(canales)
     print("      Silver de pauta: {} de {} canales ({})".format(
         len(presentes), len(canales), ", ".join(presentes) or "ninguno"))
     if not presentes:
         print("      [aviso] sin ningun Silver de pauta la inversion sale en 0",
               file=sys.stderr)
+    if congelados:
+        falta_cong = [c for c in congelados if c not in _presentes(congelados)]
+        print("      Silver congelado: {} de {} ({})".format(
+            len(congelados) - len(falta_cong), len(congelados),
+            ", ".join(_presentes(congelados)) or "ninguno"))
+        if falta_cong:
+            print("      [aviso] falta el historico congelado de {}: metas.py lo "
+                  "bajara de S3; si tampoco esta alli, la inversion de 2024 baja"
+                  .format(", ".join(falta_cong)), file=sys.stderr)
 
     # --- correr -----------------------------------------------------------
     print("\n      cwd    : {}".format(base))
