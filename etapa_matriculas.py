@@ -10,9 +10,8 @@ y adapta las rutas al flujo de la GUI:
      SharePoint; acá ya lo bajo ESTA etapa al workspace, asi que se les inyecta
      ese archivo. Evita un segundo login, 40 MB de mas, y que el bronze de
      cohorte y el de mes vean versiones distintas del mismo Excel.
-  3. Las entradas de Recibos y Contact Details se leen de Dana/. La URI de
-     DuckDB se actualiza junto con la clave, y los dos Silver comparten el
-     consolidado Contact Details configurado para este flujo.
+  3. Recibos se lee de Dana/. Contact Details e Histórico Leads se leen de la
+     raíz según la fecha de factura y ambos granos comparten ese corte.
 
 DEPENDE DE RECIBOS Y DE CONTACT DETAILS
 ---------------------------------------
@@ -28,6 +27,7 @@ Al final se bajan los dos silver al workspace: metas.py los pide como
 from __future__ import annotations
 
 import sys
+from datetime import date
 from pathlib import Path
 
 import comun
@@ -111,14 +111,15 @@ def _correr_silver(cfg: dict, grano: str) -> bool:
     # del wrapper. Redirigir alli las entradas compartidas de ambos granos.
     common = sys.modules[mod.ejecutar_silver_matriculas.__module__]
     common.KEY_RECIBOS = _key_abs(cfg, cfg["insumos"]["recibos_key"])
-    # Contact Details sale de la RAIZ desde el 27-nov-2026: lo produce el
-    # pipeline de Airflow y este flujo solo lo consume. Ver
-    # insumos.contact_details_silver_key en config.yaml.
+    # Contact Details sale de la raíz. El histórico cubre las facturas de los
+    # años anteriores al consolidado; las modernas conservan el cruce actual.
     #
     # Por eso KEY_CONTACT queda FUERA de exigir_salidas_en_dana: esa guarda
     # existe para que no se pise una ruta raiz al ESCRIBIR, y esta es de
     # lectura. KEY_RECIBOS si sigue adentro -- ese lo publica este flujo.
     common.KEY_CONTACT = _key_abs(cfg, cfg["insumos"]["contact_details_silver_key"])
+    common.KEY_CONTACT_HISTORICO = _key_abs(cfg, cfg["insumos"]["contact_details_historico_key"])
+    common.INICIO_CONTACT_MODERNO = date.fromisoformat(str(cfg["insumos"]["contact_details_inicio_moderno"]))
     comun.exigir_salidas_en_dana(common, ["KEY_RECIBOS"])
     kb, ks = _key_abs(cfg, key_bronze), _key_abs(cfg, key_silver)
     setattr(mod, attr_bronze, kb)

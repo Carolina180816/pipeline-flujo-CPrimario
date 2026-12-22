@@ -17,7 +17,8 @@ Fecha_Contabilizacion igual que Cohorte, así que el cruce aplica sin cambios.
 Requiere, ya actualizado en S3, ANTES de correr esto:
   - Bronze/matriculas_mes_bronze.py -> Bronze/Matriculas/Matriculas_Mes.parquet
   - Bronze/recibos_bronze.py       -> Bronze/Recibos/Recibos.parquet
-  - Silver/contact_details_silver.py -> Silver/Contact Details/Historico_Leads.parquet (KEY_CONTACT)
+  - Silver/contact_details_silver.py -> Contact_Details_Consolidado.parquet (KEY_CONTACT)
+                                      e Historico_Leads.parquet (KEY_CONTACT_HISTORICO)
 
 ----------------------------------------------------------------------------------------------------
 ESTRUCTURA DE LA TABLA FINAL

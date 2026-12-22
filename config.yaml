@@ -285,6 +285,9 @@ insumos:
   # OJO: esta clave NO va bajo Dana/ a proposito. Es de LECTURA; las de
   # escritura siguen protegidas por comun.exigir_salidas_en_dana().
   contact_details_silver_key: "Silver/Contact Details/Contact_Details_Consolidado.parquet"
+  # Solo Matrículas: recuperar los años anteriores a la cobertura del consolidado.
+  contact_details_historico_key: "Silver/Contact Details/Historico_Leads.parquet"
+  contact_details_inicio_moderno: "2024-01-01"
 
 # =============================================================================
 # SALIDAS — todo bajo Dana/, para no mezclarse con las otras fuentes del
