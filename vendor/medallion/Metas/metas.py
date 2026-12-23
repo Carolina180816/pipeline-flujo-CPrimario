@@ -329,9 +329,11 @@ CANALES_SILVER = ["Facebook", "Google", "LinkedIn", "Tiktok"]
 # (ya tolera canales ausentes).
 #
 # Se leen los de Dana/, que es la línea que publica el flujo de C Primario.
-# LinkedIn no está en la lista a propósito: es residuo, su último dato es de
-# 2024-12. Clever tampoco, y no por descuido -- no se paga por click, así que
-# no tiene Silver de pauta: su inversión la calcula
+# LinkedIn NO está en esa lista porque no vive en Dana/: su último dato es de
+# 2024-12 y es historia congelada, así que se baja aparte desde la raíz
+# (PAUTA_S3_CANALES_CONGELADOS, abajo). Omitirlo del todo NO es opción: se
+# lleva 31,3 M de los cortes de 2024. Clever tampoco está, y no por descuido
+# -- no se paga por click, así que no tiene Silver de pauta: su inversión la calcula
 # cargar_inversion_clever() con CPL_Clever.xlsx y la TRM.
 #
 #   METAS_PAUTA_S3=0   -> no baja nada, usa solo los locales
@@ -340,6 +342,28 @@ PAUTA_S3_ACTIVO = os.getenv("METAS_PAUTA_S3", "1") not in ("0", "false", "False"
 PAUTA_S3_PREFIJO = os.getenv("METAS_PAUTA_PREFIJO",
                              "Marketing_y_Ventas/UMV/Silver/Pauta/Dana/")
 PAUTA_S3_CANALES = ["Facebook", "Google", "Tiktok"]
+
+# CANALES CONGELADOS: historia fija que NINGÚN pipeline regenera, y que por eso
+# no vive en Dana/ sino en la raíz Silver/Pauta/.
+#
+# LinkedIn murió en dic-2024 (272 filas, may–dic 2024, ~31,3 M COP, repartidas
+# en solo tres programas: Gerencia Estratégica de RR.HH., Maestría en
+# Administración de Empresas y Gerencia de Proyectos). Antes cuadraba de pura
+# suerte: el directorio Silver local era 'Nueva Medallion/Silver/', donde había
+# quedado tirado el LinkedIn_Silver.parquet del pipeline viejo. Cuando el flujo
+# de C Primario pasó a armar su workspace desde cero, ese archivo dejó de estar
+# y cargar_inversion() lo saltó CALLADO (su `continue`), así que los cortes
+# jul/ago/oct-2024 perdieron 14,3 / 9,7 / 7,0 M sin que ningún conteo lo
+# delatara. Es el mismo golpe que tumbó a CAC.py el 1-dic-2026, solo que allá
+# reventó con NoSuchKey y acá falló en silencio.
+#
+# La ruta es la MISMA que ya lee Nueva Medallion/CAC/CAC.py, para que el
+# histórico congelado tenga un único lugar canónico. No se pone en Dana/ a
+# propósito: Dana/ es lo que PRODUCE el flujo de C Primario, y LinkedIn no lo
+# produce nadie.
+PAUTA_S3_PREFIJO_CONGELADO = os.getenv(
+    "METAS_PAUTA_PREFIJO_CONGELADO", "Marketing_y_Ventas/UMV/Silver/Pauta/")
+PAUTA_S3_CANALES_CONGELADOS = ["LinkedIn"]
 
 
 def _s3_y_bucket():
@@ -389,16 +413,25 @@ def sembrar_pauta_de_s3(dir_destino) -> None:
               f"Silver locales", file=sys.stderr)
         return
 
-    print(f"  [pauta] bajando Silver de s3://{bucket}/{PAUTA_S3_PREFIJO}")
-    for canal in PAUTA_S3_CANALES:
-        key = f"{PAUTA_S3_PREFIJO}{canal}_Silver.parquet"
+    def _bajar(canal, prefijo, etiqueta=""):
+        key = f"{prefijo}{canal}_Silver.parquet"
         local = destino / f"{canal}_Silver.parquet"
         try:
             s3.download_file(bucket, key, str(local))
-            print(f"     [OK] {canal:<10} {local.stat().st_size / 1048576:>7.1f} MB")
+            print(f"     [OK] {canal:<10} {local.stat().st_size / 1048576:>7.1f} MB{etiqueta}")
         except Exception as e:
             existe = " (se usa la copia local)" if local.exists() else " (SIN DATO)"
             print(f"     [FALTA] {canal}: {e}{existe}", file=sys.stderr)
+
+    print(f"  [pauta] bajando Silver de s3://{bucket}/{PAUTA_S3_PREFIJO}")
+    for canal in PAUTA_S3_CANALES:
+        _bajar(canal, PAUTA_S3_PREFIJO)
+
+    # Los congelados van de la raíz, no de Dana/ (ver PAUTA_S3_CANALES_CONGELADOS).
+    if PAUTA_S3_CANALES_CONGELADOS:
+        print(f"  [pauta] congelados de s3://{bucket}/{PAUTA_S3_PREFIJO_CONGELADO}")
+        for canal in PAUTA_S3_CANALES_CONGELADOS:
+            _bajar(canal, PAUTA_S3_PREFIJO_CONGELADO, "  (histórico fijo)")
 COL_COP = "Importe gastado (COP)"
 PAUTA_PROGRAMA = "Programa"
 
@@ -620,10 +653,20 @@ def cargar_inversion(dir_silver_pauta, cal_pl: pl.DataFrame) -> pl.DataFrame:
     piezas = []
     for canal in CANALES_SILVER:
         ruta = dir_silver / f"{canal}_Silver.parquet"
+        # Un canal ausente se saltaba CALLADO. Eso fue exactamente lo que se
+        # llevó la inversión de LinkedIn de los cortes de 2024 sin que nadie se
+        # enterara (ver PAUTA_S3_CANALES_CONGELADOS): la inversión de ese canal
+        # queda en CERO y el total del tablero baja, pero ningún conteo lo
+        # delata porque no faltan filas, falta un archivo. Ahora avisa.
         if not ruta.exists():
+            print(f"  [pauta] FALTA {ruta.name} en {dir_silver} — la inversión de "
+                  f"{canal} queda en CERO y los totales por cohorte bajan sin aviso. "
+                  f"Si es un canal vivo, revisa la siembra desde S3.", file=sys.stderr)
             continue
         x = pl.read_parquet(ruta)
         if COL_COP not in x.columns:
+            print(f"  [pauta] {ruta.name} no trae la columna '{COL_COP}' — "
+                  f"la inversión de {canal} queda en CERO.", file=sys.stderr)
             continue
         d = x.select([
             pl.lit(canal).alias("Canal"),

@@ -43,7 +43,9 @@ from Common.aws_config import (  # noqa: E402
 
 # --- Entradas comunes (Bronze/Silver/Dim, en S3) ---
 KEY_RECIBOS = os.getenv("KEY_RECIBOS", "Marketing_y_Ventas/UMV/Bronze/Recibos/Recibos.parquet")
-KEY_CONTACT = os.getenv("KEY_CONTACT", "Marketing_y_Ventas/UMV/Silver/Contact Details/Historico_Leads.parquet")
+KEY_CONTACT = os.getenv("KEY_CONTACT", "Marketing_y_Ventas/UMV/Silver/Contact Details/Contact_Details_Consolidado.parquet")
+KEY_CONTACT_HISTORICO = os.getenv("KEY_CONTACT_HISTORICO", "Marketing_y_Ventas/UMV/Silver/Contact Details/Historico_Leads.parquet")
+INICIO_CONTACT_MODERNO = date.fromisoformat(os.getenv("INICIO_CONTACT_MODERNO", "2024-01-01"))
 
 # Calendario: mismo parquet que usa el resto del pipeline (Fecha -> Cohorte_Fecha).
 KEY_CALENDARIO = os.getenv("KEY_CALENDARIO", "Marketing_y_Ventas/UMV/Dim/Calendario/Calendario.parquet")
@@ -360,7 +362,7 @@ def cargar_recibos(key):
     return rec.rename(ren)
 
 
-def cargar_contact_details(key):
+def cargar_contact_details(key, hasta: date | None = None):
     """Leads normalizados, con llave de cédula Y de email.
 
     Devuelve: __lid, __ced, __email, Fecha_Creacion (Datetime), ID_Origen,
@@ -373,6 +375,9 @@ def cargar_contact_details(key):
               if c not in cd.columns]
     if faltan:
         raise SystemExit(f"Contact Details no trae columnas obligatorias: {faltan}")
+
+    if hasta is not None:
+        cd = cd.filter(pl.col(CD_FECHA_CREACION).dt.date() < hasta)
 
     sel = [
         _clave(pl.col(CD_CEDULA)).alias("__ced"),
@@ -440,6 +445,50 @@ def emparejar_leads(m_keys, cd):
     return pl.concat([p_ced, p_email], how="vertical").unique(subset=["__mid", "__lid"])
 
 
+def cruzar_fuente_contact_details(df, key, hasta: date | None = None):
+    """Calcula conteos y cruces usando exclusivamente una fuente de leads."""
+    cd = cargar_contact_details(key, hasta=hasta)
+    por_ced, por_email = calcular_conteos(cd)
+    n = df.height
+    df = (df.join(por_ced, on="__ced", how="left")
+            .join(por_email, on="__email", how="left")
+            .with_columns([
+                pl.col("Veces_Cedula").fill_null(0),
+                pl.col("Veces_Email").fill_null(0),
+            ]))
+    _verificar(df, n, "conteos por cédula / email")
+    return df, emparejar_leads(df.select("__mid", "__ced", "__email"), cd)
+
+
+def cruzar_contact_details_por_periodo(df):
+    """Enruta por fecha de factura, sin mezclar las coincidencias de ambos orígenes.
+
+    Se carga una fuente a la vez. Las facturas anteriores al corte usan solo
+    los leads históricos anteriores a él; las modernas y las de fecha nula
+    siguen el cruce habitual con Contact Details Consolidado.
+    """
+    antigua = (pl.col("Fecha_Contabilizacion").dt.date() < INICIO_CONTACT_MODERNO).fill_null(False)
+    historicas = df.filter(antigua)
+    modernas = df.filter(~antigua)
+    print(f"      matrículas anteriores a {INICIO_CONTACT_MODERNO}: {historicas.height:,}"
+          f" | modernas o sin fecha: {modernas.height:,}")
+
+    partes = []
+    if historicas.height:
+        partes.append(cruzar_fuente_contact_details(
+            historicas, KEY_CONTACT_HISTORICO, hasta=INICIO_CONTACT_MODERNO))
+    if modernas.height or not partes:
+        partes.append(cruzar_fuente_contact_details(modernas, KEY_CONTACT))
+
+    if len(partes) == 1:
+        return partes[0]
+
+    con_conteos = pl.concat([parte[0] for parte in partes]).sort("__mid")
+    _verificar(con_conteos, df.height, "unión de períodos de Contact Details")
+    pares = pl.concat([parte[1] for parte in partes])
+    return con_conteos, pares
+
+
 def resumen_leads(pairs):
     """Fecha mínima / máxima de ingreso Inconcert por matrícula."""
     return pairs.group_by("__mid").agg(
@@ -453,7 +502,7 @@ def campos_primer_cruce(pairs):
     factura (pairs ya viene acotado a Fecha_Creacion <= Fecha_Contabilizacion),
     y por campo el primer valor no nulo (mismo criterio que ya se usaba para el
     teléfono)."""
-    p = pairs.sort("Fecha_Creacion", descending=True, nulls_last=True)
+    p = pairs.sort(["Fecha_Creacion", "__lid"], descending=[True, False], nulls_last=True)
     return (p.group_by("__mid", maintain_order=True)
              .agg([
                  pl.col("ID_Origen").drop_nulls().first().alias("ID_Origen_Primer_Cruce"),
@@ -467,7 +516,7 @@ def campos_primer_cruce(pairs):
 def mejor_lead(pairs, fechas):
     """OUTER APPLY: por cada matrícula, el lead que coincide con la Fecha de
     Validación de Ingreso (sección 7 del documento). Orden: 1) coincidencia
-    exacta, 2) más cercano en días, 3) más reciente.
+    exacta, 2) más cercano en días, 3) más reciente, 4) orden original.
 
     OJO: el documento solo contempla la coincidencia exacta. El desempate por
     cercanía es una extensión de este script; las filas donde NO hubo
@@ -480,8 +529,8 @@ def mejor_lead(pairs, fechas):
             .dt.total_days().abs().alias("__absdays"),
     ])
     p = p.sort(
-        by=["__mid", "__exact", "__absdays", "Fecha_Creacion"],
-        descending=[False, True, False, True],   # exacto primero, cercano, reciente
+        by=["__mid", "__exact", "__absdays", "Fecha_Creacion", "__lid"],
+        descending=[False, True, False, True, False],
         nulls_last=True,
     )
     return (
@@ -667,8 +716,7 @@ def expr_fecha_validacion():
 
 
 # ------------------------- pipeline -------------------------
-def procesar(df, recibos, cd, conteos, calendario, dim_programas, estado_programas):
-    por_ced, por_email = conteos
+def procesar(df, recibos, calendario, dim_programas, estado_programas):
     tabla_estado, cohortes_cubiertas = estado_programas
 
     # -1) renombrar encabezados a los nombres del view
@@ -710,13 +758,7 @@ def procesar(df, recibos, cd, conteos, calendario, dim_programas, estado_program
 
     # 3) conteos independientes por cédula y por email
     n = df.height
-    df = (df.join(por_ced, on="__ced", how="left")
-            .join(por_email, on="__email", how="left")
-            .with_columns([
-                pl.col("Veces_Cedula").fill_null(0),
-                pl.col("Veces_Email").fill_null(0),
-            ]))
-    _verificar(df, n, "conteos por cédula / email")
+    df, pairs_todos = cruzar_contact_details_por_periodo(df)
 
     # 4) leads emparejados (cédula O email): dos vistas con propósitos distintos.
     #      - pairs_todos: TODOS los cruces, sin filtrar por fecha. Alimenta
@@ -731,7 +773,6 @@ def procesar(df, recibos, cd, conteos, calendario, dim_programas, estado_program
     #        es un reingreso a la base para otro programa) -- ver
     #        expr_fecha_validacion() para cómo la rama "posterior" ya deja
     #        Fecha_Validacion_Ingreso en null en ese caso.
-    pairs_todos = emparejar_leads(df.select(["__mid", "__ced", "__email"]), cd)
     pairs = (pairs_todos
                 .join(df.select(["__mid", "Fecha_Contabilizacion"]), on="__mid", how="left")
                 .filter(pl.col("Fecha_Creacion").dt.date() <=
@@ -956,8 +997,6 @@ def ejecutar_silver_matriculas(key_bronze: str, key_silver: str, backup_prefix: 
     Mes) -- misma regla de negocio, distinto Bronze de entrada."""
     print("[1/6] Descargando Bronze desde S3...")
     recibos = cargar_recibos(KEY_RECIBOS)
-    cd      = cargar_contact_details(KEY_CONTACT)
-    conteos = calcular_conteos(cd)
     bronze  = leer_parquet_s3(key_bronze)
 
     print("\n[1b/6] Cargando Calendario, Dim_Programas e Historico Metas (Cohorte)...")
@@ -971,7 +1010,7 @@ def ejecutar_silver_matriculas(key_bronze: str, key_silver: str, backup_prefix: 
           f"{max(cohortes_cubiertas) if cohortes_cubiertas else '-'})")
 
     print("\n[2/6] Aplicando transformaciones Silver...")
-    resultado = procesar(bronze, recibos, cd, conteos, calendario,
+    resultado = procesar(bronze, recibos, calendario,
                          dim_programas, estado_programas)
     print(f"      {resultado.height:,} filas, {resultado.width} cols")
 

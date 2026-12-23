@@ -257,6 +257,14 @@ insumos:
   pauta_key: "Silver/Pauta/Dana/{canal}_Silver.parquet"
   pauta_destino: "medallion/Silver/{canal}_Silver.parquet"
 
+  # Canales CONGELADOS: historia fija que no produce ninguna etapa, por eso NO
+  # estan en Dana/ sino en la raiz Silver/Pauta/. metas.py los baja solo (ver
+  # PAUTA_S3_CANALES_CONGELADOS). Van aca para que el chequeo de insumos de la
+  # etapa 'metas' los cuente: si falta LinkedIn, los cortes jul/ago/oct-2024
+  # pierden ~31,3 M de inversion y nada mas lo delata.
+  pauta_canales_congelados: ["LinkedIn"]
+  pauta_key_congelado: "Silver/Pauta/{canal}_Silver.parquet"
+
   # Recibos.parquet que consume el bronze de matriculas para enriquecer con
   # N_Cedula / Email_Recibos. Ahora apunta a Dana/: lo produce la etapa
   # "recibos" de este flujo, de la que matriculas depende.
@@ -277,6 +285,9 @@ insumos:
   # OJO: esta clave NO va bajo Dana/ a proposito. Es de LECTURA; las de
   # escritura siguen protegidas por comun.exigir_salidas_en_dana().
   contact_details_silver_key: "Silver/Contact Details/Contact_Details_Consolidado.parquet"
+  # Solo Matrículas: recuperar los años anteriores a la cobertura del consolidado.
+  contact_details_historico_key: "Silver/Contact Details/Historico_Leads.parquet"
+  contact_details_inicio_moderno: "2024-01-01"
 
 # =============================================================================
 # SALIDAS — todo bajo Dana/, para no mezclarse con las otras fuentes del

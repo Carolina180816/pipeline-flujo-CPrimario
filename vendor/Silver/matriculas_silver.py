@@ -16,7 +16,8 @@ ejecutar_silver_matriculas().
 Requiere, ya actualizados en S3, ANTES de correr esto:
   - Bronze/recibos_bronze.py       -> Bronze/Recibos/Recibos.parquet
   - Bronze/matriculas_bronze.py    -> Bronze/Matriculas/Matriculas.parquet
-  - Silver/contact_details_silver.py -> Silver/Contact Details/Historico_Leads.parquet (KEY_CONTACT)
+  - Silver/contact_details_silver.py -> Contact_Details_Consolidado.parquet (KEY_CONTACT)
+                                      e Historico_Leads.parquet (KEY_CONTACT_HISTORICO)
 
 ----------------------------------------------------------------------------------------------------
 ESTRUCTURA DE LA TABLA FINAL
