@@ -174,6 +174,8 @@ RENAME_MATRICULAS = {
     "Ingreso bruto": "Ingreso_Bruto",
     "Beca": "Beca",
     "Descuento": "Descuento",
+    "Descuento (Convenio)": "Descuento_Convenio",
+    "Valor - Dcto (Convenio)": "Valor_Dcto_Convenio",
     "Vr Alivio": "Vr_Alivio",
     "Desc. Pronto pago": "Desc_Pronto_Pago",
     "Patrocinio": "Patrocinio",
@@ -214,7 +216,8 @@ COLUMNAS_BASE = [
     "Snies", "Codigo_SAP", "Codigo_Banner", "Programa_Base", "Financiacion",
     "Icetex", "Credito_Convenio", "Modo_Pago", "Tipo_Estudiante", "Num_Factura",
     "Concepto_Matricula", "Num_Pedido", "Cant_Matricula", "Ingreso_Bruto", "Beca",
-    "Descuento", "Vr_Alivio", "Desc_Pronto_Pago", "Patrocinio", "Recargo",
+    "Descuento", "Descuento_Convenio", "Valor_Dcto_Convenio",
+    "Vr_Alivio", "Desc_Pronto_Pago", "Patrocinio", "Recargo",
     "Subsidio", "Credito_Convenio_Val", "Credito_Icetex_Val", "Ingreso_Neto",
     "Fecha_Contabilizacion", "Observaciones", "Periodo_CCP", "Categoria_Periodo",
     # --- Estandarizar / normalizar / calculadas de fecha ---
@@ -722,6 +725,13 @@ def procesar(df, recibos, calendario, dim_programas, estado_programas):
     # -1) renombrar encabezados a los nombres del view
     df = df.rename({k: v for k, v in RENAME_MATRICULAS.items()
                     if k in df.columns and v not in df.columns})
+
+    # Mantener el esquema también al reprocesar Bronze históricos.
+    df = df.with_columns([
+        (pl.col(nombre) if nombre in df.columns else pl.lit(None))
+        .cast(tipo, strict=False).alias(nombre)
+        for nombre, tipo in (("Descuento_Convenio", pl.Utf8), ("Valor_Dcto_Convenio", pl.Float64))
+    ])
 
     # 0) dedup de matrículas (no-op si ya viene limpio)
     if DEDUP_MATRICULAS:

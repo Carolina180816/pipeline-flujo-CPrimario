@@ -310,6 +310,8 @@ RENOMBRAR = {
     "Ingreso bruto"                     : "Ingreso_Bruto",
     "Beca"                              : "Beca",
     "Descuento"                         : "Descuento",
+    "Descuento (Convenio)"              : "Descuento_Convenio",
+    "Valor - Dcto (Convenio)"           : "Valor_Dcto_Convenio",
     "Vr Alivio"                         : "Vr_Alivio",
     "Desc. Pronto pago"                 : "Desc_Pronto_Pago",
     "Patrocinio"                        : "Patrocinio",
@@ -380,7 +382,12 @@ def limpiar_matriculas(df: pd.DataFrame) -> pd.DataFrame:
     """Renombra al esquema común y tipa fechas/decimales/texto. Igual para
     Cohorte y Mes -- lo que difiera (enriquecimiento con Recibos, upsert
     incremental, etc.) lo hace cada script después de llamar a esto."""
-    df = df.rename(columns=RENOMBRAR)
+    df = df.rename(columns=lambda c: RENOMBRAR.get(str(c).strip(), c))
+    # Los reportes anteriores no incluyen el desglose por convenio.
+    convenio = df.get("Descuento_Convenio", pd.Series(index=df.index, dtype="string"))
+    df["Descuento_Convenio"] = convenio.astype("string").str.strip().replace("", pd.NA)
+    valor = df.get("Valor_Dcto_Convenio", pd.Series(index=df.index, dtype="float64"))
+    df["Valor_Dcto_Convenio"] = pd.to_numeric(valor, errors="coerce").astype("float64")
 
     for col in ["Fecha_Contabilizacion", "Periodo_CCP"]:
         if col in df.columns:
