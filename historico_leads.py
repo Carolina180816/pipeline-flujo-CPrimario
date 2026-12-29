@@ -712,7 +712,12 @@ def guardar_excel(hojas: dict[str, pl.DataFrame], ruta: Path) -> None:
                 for celda in fila:
                     celda.font = letra
             for i, (columna, tipo) in enumerate(tabla.schema.items(), start=1):
-                hoja.column_dimensions[get_column_letter(i)].width = ancho_columna(tabla[columna])
+                ancho = ancho_columna(tabla[columna])
+                formato = "#,##0" if tipo.is_integer() else "0.0" if tipo.is_float() else None
+                hoja.column_dimensions[get_column_letter(i)].width = max(ancho, 10) if formato else ancho
+                if formato:
+                    for (celda,) in hoja.iter_rows(min_row=2, min_col=i, max_col=i):
+                        celda.number_format = formato
                 if tipo == pl.Date:
                     for (celda,) in hoja.iter_rows(min_row=2, min_col=i, max_col=i):
                         celda.number_format = "DD/MM/YYYY"
