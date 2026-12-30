@@ -68,7 +68,7 @@ def test_asignar_canal(cascada, origen, fecha, esperado):
 ADM = "Administración de Empresas"
 
 
-def _contactos(origenes, fechas, campanas=None, programas=None):
+def _contactos(origenes, fechas, campanas=None, programas=None, ids=None):
     """ContactDetail mínimo con datos completos. fechas y campanas: una por fila o una para todas."""
     n = len(origenes)
 
@@ -77,6 +77,7 @@ def _contactos(origenes, fechas, campanas=None, programas=None):
 
     return pl.DataFrame(
         {
+            "Id": ids or [str(i) for i in range(n)],
             "ID de origen": origenes,
             "ID de campaña": por_fila(campanas, ""),
             "_fecha": por_fila(fechas, None),
@@ -291,6 +292,17 @@ def test_desde_noviembre_solo_contactos_con_datos_completos(cascada):
     contactos = contactos.with_columns(pl.Series("Numero_de_identidad", ["", "", "123"]))
     salida = leads_de_contactos(contactos, octubre, noviembre, cascada)
     assert salida["_fecha"].to_list() == [octubre, noviembre]
+
+
+def test_programa_por_contacto_solo_para_los_de_la_lista(cascada):
+    """Sin programa válido no cuenta, salvo los contactos que el DMK sí contó."""
+    dia = date(2023, 10, 10)
+    contactos = _contactos(["RR-SS/FACEBOOK"] * 2, dia, programas="FALSE", ids=["914674", "1"])
+    leads = leads_de_contactos(contactos, dia, dia, cascada)
+    assert leads.select("Id", "Canal", "Programa").rows() == [
+        ("914674", "Orgánico RR-SS", "Ingeniería de Sistemas"),
+        ("1", "Sin Clasificar", "FALSE"),
+    ]
 
 
 def test_feria_virtual_cuenta_en_google_desde_septiembre(cascada):

@@ -113,6 +113,14 @@ ORIGEN_EBOOK = r"(?i)^EBOOK"
 # En el acumulado ese programa vacío aparece como "false".
 PROGRAMAS_SIN_CLASIFICAR = ["", "FALSE", "OTRO PROGRAMA", "NO EXISTE CODIGO"]
 
+# Contactos que llegan sin programa válido en el ContactDetail y que el DMK sí
+# contó, con este programa (Id del contacto -> programa). Son dos de Orgánico
+# RR-SS del 10 de octubre de 2023; con ellos ese canal da exacto en octubre.
+PROGRAMA_POR_CONTACTO = {
+    "914674": "Ingeniería de Sistemas",
+    "915130": "Ingeniería Industrial",
+}
+
 # Orígenes de conversiones que el DMK contaba en un canal distinto al de la
 # cascada. Validado con la columna CANAL de las bases de jul y ago 2023. En el
 # ContactDetail no aplica: ahí Dana dejaba RR-SS/FACEBOOK en Orgánico RR-SS.
@@ -397,6 +405,9 @@ def leads_de_contactos(contactos: pl.DataFrame, desde: date, hasta: date, cascad
     que entran desde LEADS_POR_CONTACTO_DESDE (antes salen de las conversiones).
     """
     datos = contactos.filter(pl.col("_fecha").is_between(desde, hasta))
+    datos = datos.with_columns(
+        pl.col("Id").replace_strict(PROGRAMA_POR_CONTACTO, default=pl.col("Programa")).alias("Programa")
+    )
     datos = datos.with_columns(
         pl.col("_fecha").alias("_dia_lead"),
         asignar_canal(datos, "ID de origen", "ID de campaña", "_fecha", cascada).alias("Canal"),
