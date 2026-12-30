@@ -16,6 +16,7 @@ from historico_leads import (
     guardar_excel,
     leads_de_contactos,
     leads_de_conversion,
+    leer_contactos,
     leer_dmk,
     leer_fecha,
     valor_unico_por,
@@ -203,6 +204,20 @@ def test_reglas_del_dmk_en_contact_detail(cascada):
     canales = leads_de_contactos(contactos, dia, dia, cascada)["Canal"].to_list()
     # sin programa no cuenta, pero el rezagado de Facebook sí
     assert canales == ["Orgánico RR-SS", "Sin Clasificar", "Sin Clasificar", "Facebook"]
+
+
+def test_leer_contactos_quita_repetidos_pero_no_las_filas_sin_id(tmp_path):
+    """Un Id repetido queda una vez (la última); las filas sin Id no se juntan en una sola."""
+    viejo, nuevo = tmp_path / "2022.xlsx", tmp_path / "2023.xlsx"
+    pd.DataFrame({"Id": ["1", None], "Etapa": ["vieja", "a"], "Fecha de creación": ["2022-12-31"] * 2}).to_excel(
+        viejo, index=False
+    )
+    pd.DataFrame(
+        {"Id": ["1", None, None], "Etapa": ["nueva", "b", "c"], "Fecha de creación": ["2023-01-01"] * 3}
+    ).to_excel(nuevo, index=False)
+    contactos = leer_contactos([viejo, nuevo])
+    assert contactos.filter(pl.col("Id") == "1")["Etapa"].to_list() == ["nueva"]
+    assert sorted(contactos.filter(pl.col("Id").is_null())["Etapa"]) == ["a", "b", "c"]
 
 
 def test_leer_fecha_con_formatos_mezclados():

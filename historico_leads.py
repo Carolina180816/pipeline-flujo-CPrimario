@@ -32,7 +32,8 @@ creación del contacto. "Canal Seguimiento" sigue la regla del Silver (el Canal,
 con "Organico Inbound" sin tilde). En Facebook y Google el programa es el de la
 campaña, y el nivel académico sale del programa.
 Ojo: el Id no es único. Un contacto puede ser lead en varios meses, o en
-Facebook y Google el mismo mes, igual que en el DMK.
+Facebook y Google el mismo mes, igual que en el DMK. También dos veces en
+Facebook el mismo mes, si convirtió y además vino en una carga de rezagados.
 
 Uso:
     python historico_leads.py \
@@ -270,9 +271,13 @@ def leer_contactos(rutas: list[Path]) -> pl.DataFrame:
     """
     ContactDetail de uno o varios años. Los años anteriores al periodo sirven
     para completar los datos de contactos viejos que convirtieron en el periodo.
+    Los repetidos se quitan por Id; las filas sin Id se dejan todas, porque no se
+    puede saber si son la misma persona.
     """
     partes = [pl.read_excel(r, sheet_id=1, infer_schema_length=0) for r in rutas]
-    contactos = pl.concat(partes, how="diagonal_relaxed").unique("Id", keep="last")
+    contactos = pl.concat(partes, how="diagonal_relaxed")
+    sin_id = contactos.filter(pl.col("Id").is_null())
+    contactos = pl.concat([contactos.filter(pl.col("Id").is_not_null()).unique("Id", keep="last"), sin_id])
     return contactos.with_columns(leer_fecha("Fecha de creación").dt.date().alias("_fecha"))
 
 
