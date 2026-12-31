@@ -25,7 +25,9 @@ Salidas:
 Reglas vigentes:
   * Inversión: la pauta se prorratea POR CANAL con la bolsa de "Campañas
     Generales" de Facebook, Google y Tiktok; el share sale de los leads
-    Completos de Contact Details. Clever es inversión directa, sin IVA.
+    Completos de Contact Details. Clever es inversión directa (leads x CPL).
+    Desde el 31-dic-2026 la inversión real va CON IVA (INVERSION_CON_IVA):
+    pauta y Clever. La Meta de inversión NO se toca: sale tal cual del Excel.
   * Real del Tipo "Lead": sale de Consolidado_Leads.parquet (Contact Details +
     Clever + Referidos), no del silver.
   * Conversion = Matriculas / Lead.
@@ -433,6 +435,16 @@ def sembrar_pauta_de_s3(dir_destino) -> None:
         for canal in PAUTA_S3_CANALES_CONGELADOS:
             _bajar(canal, PAUTA_S3_PREFIJO_CONGELADO, "  (histórico fijo)")
 COL_COP = "Importe gastado (COP)"
+
+# Inversión real CON IVA (31-dic-2026). False vuelve al criterio anterior.
+# La pauta toma COL_COP_IVA, la misma columna que usa CAC.py. Esa columna sale
+# de la bolsa mensual que se llena a mano en el Excel de cada canal: mientras el
+# mes no está cargado viene vacía o igual a COL_COP, y ahí se estima COL_COP x
+# (1 + IVA). No se estima antes de CORTE_INVERSION (COL_COP no es confiable en
+# esos años) ni en los canales congelados (su bolsa ya es la definitiva).
+INVERSION_CON_IVA = True
+COL_COP_IVA = "Importe + IVA COP"
+FACTOR_IVA = 1.16
 PAUTA_PROGRAMA = "Programa"
 
 # --- Programa activo/inactivo por cohorte (solo afecta consolidado_metas_cohorte) ---
@@ -648,6 +660,36 @@ def normalizar_contact(cd: pl.DataFrame) -> pl.DataFrame:
 # =====================================================================
 # INVERSIÓN
 # =====================================================================
+def monto_pauta(x: pl.DataFrame, canal: str) -> pl.DataFrame:
+    """Agrega 'Monto' al Silver de un canal, con o sin IVA (INVERSION_CON_IVA)."""
+    cop = pl.col(COL_COP).cast(pl.Float64)
+    if not INVERSION_CON_IVA:
+        return x.with_columns(cop.alias("Monto"))
+    if COL_COP_IVA not in x.columns:
+        print(f"  [pauta] {canal}: no trae '{COL_COP_IVA}'; se estima el IVA "
+              f"(x {FACTOR_IVA}) en todos los meses.", file=sys.stderr)
+        return x.with_columns((cop * FACTOR_IVA).alias("Monto"))
+
+    con_iva = pl.col(COL_COP_IVA).cast(pl.Float64)
+    fecha = pl.col("Fecha").cast(pl.Date, strict=False)
+    x = x.with_columns(fecha.dt.truncate("1mo").alias("_mes"))
+    # Mes sin la bolsa cargada: el total con IVA no supera al total sin IVA.
+    sin_bolsa = ((con_iva.sum().over("_mes") <= cop.sum().over("_mes") * 1.005)
+                 & (pl.col("_mes") >= CORTE_INVERSION)
+                 & pl.lit(canal not in PAUTA_S3_CANALES_CONGELADOS)).fill_null(False)
+    x = x.with_columns(sin_bolsa.alias("_estimar"))
+    estimados = (x.filter(pl.col("_estimar") & (cop != 0))
+                  .get_column("_mes").unique().sort().to_list())
+    if estimados:
+        print(f"  [pauta] {canal}: IVA estimado (x {FACTOR_IVA}) en "
+              f"{', '.join(m.strftime('%Y-%m') for m in estimados)}: "
+              f"el Excel aún no trae la inversión con IVA de ese mes.")
+    return x.with_columns(
+        pl.when(pl.col("_estimar")).then(cop * FACTOR_IVA)
+          .otherwise(pl.coalesce([con_iva, cop * FACTOR_IVA])).alias("Monto")
+    ).drop("_mes", "_estimar")
+
+
 def cargar_inversion(dir_silver_pauta, cal_pl: pl.DataFrame) -> pl.DataFrame:
     dir_silver = Path(dir_silver_pauta)
     piezas = []
@@ -668,11 +710,11 @@ def cargar_inversion(dir_silver_pauta, cal_pl: pl.DataFrame) -> pl.DataFrame:
             print(f"  [pauta] {ruta.name} no trae la columna '{COL_COP}' — "
                   f"la inversión de {canal} queda en CERO.", file=sys.stderr)
             continue
-        d = x.select([
+        d = monto_pauta(x, canal).select([
             pl.lit(canal).alias("Canal"),
             pl.col(PAUTA_PROGRAMA).cast(pl.Utf8).alias("Programa"),
             pl.col("Fecha").cast(pl.Date, strict=False).alias("Fecha_Creacion"),
-            pl.col(COL_COP).cast(pl.Float64).alias("Monto"),
+            pl.col("Monto"),
         ]).with_columns([
             pl.col("Fecha_Creacion").dt.strftime("%Y-%m").alias("Mes_Key"),
             pl.col("Programa").is_in(PROGRAMAS_BOLSA).alias("Es_Bolsa"),
@@ -725,6 +767,8 @@ def cargar_inversion_clever(dir_canales, cal_pl: pl.DataFrame) -> pl.DataFrame:
     trm_map = cargar_trm_central()
     # Sin redondear aquí: el redondeo va una sola vez sobre el total agregado.
     cpl["CPL_COP"] = cpl["CPL MXN"] * cpl["Mes_Key"].map(trm_map)
+    if INVERSION_CON_IVA:
+        cpl["CPL_COP"] *= FACTOR_IVA
     cpl_map = {(r["Mes_Key"], r["NIVEL_norm"]): r["CPL_COP"] for _, r in cpl.iterrows()}
 
     leads["Nivel_norm"] = leads["Programa"].map(_nivel_de_programa)
