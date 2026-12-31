@@ -451,6 +451,10 @@ def emparejar_leads(m_keys, cd):
 def cruzar_fuente_contact_details(df, key, hasta: date | None = None):
     """Calcula conteos y cruces usando exclusivamente una fuente de leads."""
     cd = cargar_contact_details(key, hasta=hasta)
+    return _cruzar_con_leads(df, cd)
+
+
+def _cruzar_con_leads(df, cd):
     por_ced, por_email = calcular_conteos(cd)
     n = df.height
     df = (df.join(por_ced, on="__ced", how="left")
@@ -463,12 +467,29 @@ def cruzar_fuente_contact_details(df, key, hasta: date | None = None):
     return df, emparejar_leads(df.select("__mid", "__ced", "__email"), cd)
 
 
-def cruzar_contact_details_por_periodo(df):
-    """Enruta por fecha de factura, sin mezclar las coincidencias de ambos orígenes.
+def _sin_lead_previo(df, pares) -> pl.DataFrame:
+    """Matrículas con fecha que no tienen ningún lead creado el día de la factura o antes."""
+    con_previo = (pares.join(df.select("__mid", "Fecha_Contabilizacion"), on="__mid", how="inner")
+                       .filter(pl.col("Fecha_Creacion").dt.date() <=
+                               pl.col("Fecha_Contabilizacion").dt.date())
+                       .select("__mid").unique())
+    return (df.filter(pl.col("Fecha_Contabilizacion").is_not_null())
+              .join(con_previo, on="__mid", how="anti"))
 
-    Se carga una fuente a la vez. Las facturas anteriores al corte usan solo
-    los leads históricos anteriores a él; las modernas y las de fecha nula
-    siguen el cruce habitual con Contact Details Consolidado.
+
+def cruzar_contact_details_por_periodo(df):
+    """Enruta por fecha de factura; el histórico rescata las que no tienen lead.
+
+    - Facturas anteriores al corte: solo leads históricos anteriores a él.
+    - Facturas modernas (y sin fecha): Contact Details Consolidado, que empieza
+      en el corte.
+    - RESCATE (30-dic-2026): las modernas sin ningún lead previo a la factura se
+      buscan además en el histórico anterior al corte (leads de 2022 y 2023).
+      Antes quedaban sin canal y el CAC las mandaba a Otros. Las que ya tienen
+      un lead previo no se tocan: conservan su canal. No hay leads repetidos
+      entre fuentes porque el corte las separa por fecha de creación.
+
+    El consolidado se libera antes de cargar el histórico, que se lee una vez.
     """
     antigua = (pl.col("Fecha_Contabilizacion").dt.date() < INICIO_CONTACT_MODERNO).fill_null(False)
     historicas = df.filter(antigua)
@@ -476,20 +497,38 @@ def cruzar_contact_details_por_periodo(df):
     print(f"      matrículas anteriores a {INICIO_CONTACT_MODERNO}: {historicas.height:,}"
           f" | modernas o sin fecha: {modernas.height:,}")
 
-    partes = []
-    if historicas.height:
-        partes.append(cruzar_fuente_contact_details(
-            historicas, KEY_CONTACT_HISTORICO, hasta=INICIO_CONTACT_MODERNO))
-    if modernas.height or not partes:
-        partes.append(cruzar_fuente_contact_details(modernas, KEY_CONTACT))
+    conteos, pares = [], []
+    rescate = modernas.clear()
+    if modernas.height or not historicas.height:
+        mod, pares_mod = cruzar_fuente_contact_details(modernas, KEY_CONTACT)
+        rescate = _sin_lead_previo(mod, pares_mod)
+        conteos.append(mod)
+        pares.append(pares_mod)
 
-    if len(partes) == 1:
-        return partes[0]
+    if historicas.height or rescate.height:
+        cd = cargar_contact_details(KEY_CONTACT_HISTORICO, hasta=INICIO_CONTACT_MODERNO)
+        if historicas.height:
+            hist, pares_hist = _cruzar_con_leads(historicas, cd)
+            conteos.append(hist)
+            pares.append(pares_hist)
+        if rescate.height:
+            res, pares_res = _cruzar_con_leads(
+                rescate.drop("Veces_Cedula", "Veces_Email"), cd)
+            print(f"      modernas sin lead previo: {rescate.height:,} | rescatadas con el "
+                  f"histórico: {pares_res['__mid'].n_unique():,}")
+            # Los conteos se suman: son leads de fechas distintas.
+            extra = res.select("__mid", pl.col("Veces_Cedula").alias("_vc"),
+                               pl.col("Veces_Email").alias("_ve"))
+            conteos[0] = (conteos[0].join(extra, on="__mid", how="left")
+                          .with_columns(
+                              (pl.col("Veces_Cedula") + pl.col("_vc").fill_null(0)).alias("Veces_Cedula"),
+                              (pl.col("Veces_Email") + pl.col("_ve").fill_null(0)).alias("Veces_Email"))
+                          .drop("_vc", "_ve"))
+            pares.append(pares_res)
 
-    con_conteos = pl.concat([parte[0] for parte in partes]).sort("__mid")
+    con_conteos = pl.concat(conteos).sort("__mid")
     _verificar(con_conteos, df.height, "unión de períodos de Contact Details")
-    pares = pl.concat([parte[1] for parte in partes])
-    return con_conteos, pares
+    return con_conteos, pl.concat(pares)
 
 
 def resumen_leads(pairs):
